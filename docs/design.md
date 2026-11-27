@@ -335,6 +335,23 @@ auditor could PASS after reading only the diff, with `FINDINGS: none`. Decisions
 - The implementer reads the parent PRD and the parts of `docs/design.md` and `CLAUDE.md` the issue
   touches before coding.
 
+## Hostile inputs (#483)
+
+A benchmark run passed every hidden test yet diverged from the reference on inputs the brief never named
+(lone-CR line endings, a closed stdout): the auditor only tried "the obvious edge cases the rules imply", and
+a crash on an unnamed input read as an "extra". Decisions:
+- One short list of hostile inputs by kind of change (file input, command line, output, numbers and dates),
+  in `prompts/hostile-inputs.md`, placed in impl and audit through `{{HOSTILE_INPUTS}}` (`src/prompts.ts`): one
+  source, never two copies. Only the groups that match what the change touches apply.
+- The implementer runs the groups that apply before shipping, follows the platform's usual behaviour where the
+  issue is silent (any of LF, CRLF and lone CR ends a line; a closed stdout exits quietly), and lists what it tried
+  in the PR body.
+- The auditor runs them by hand in step 4. A crash, a hang, a traceback or a wrong exit on a valid input is a
+  FAIL even when the issue does not mention it; robustness is not an extra; a different reasonable choice where
+  the issue is silent is not a defect. A PASS lists each group tried with its command and output.
+- No fuzzer in a session: the bench's differential fuzz stays the measure (an `hx1` run of `ledge` or `sift`
+  before and after: hidden tests passed, fuzz divergences and fuzz classes).
+
 ## Test time (PRD #182)
 
 How long workers spend in tests, and how long the gate takes, so a slow suite shows up before it costs turns.

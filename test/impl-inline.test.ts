@@ -96,6 +96,7 @@ test('impl prompt: the issue (trusted comments only) and its PRD after it, betwe
     '(2 comments from untrusted accounts hidden)'])
     assert.ok(b.text.includes(w), w);
   assert.doesNotMatch(p10, /MALLORY/, 'no untrusted comment anywhere in the prompt');
+  assert.ok(p10.includes('lone-CR') && !p10.includes('{{HOSTILE_INPUTS}}'), 'the hostile-input list (#483)');
   assert.ok(b.text.indexOf('#9 the PRD 9') > b.text.indexOf('TRUSTED-HX on the issue'), 'the PRD after the issue');
   assert.ok(p10.indexOf(b.before) < p10.indexOf(step1(p10)), 'the block before the numbered steps');
   // with the text inlined, step 1 is not a script call: the script is named only for reading them again
