@@ -22,6 +22,7 @@ export interface UsageRecord {
   testRuns?: number;
   testFailedRuns?: number;
   workersTarget?: number; // hx run's worker target when the turn was recorded: the auto-scaled one, else the fixed count
+  account?: string; // the Claude account the turn ran on (#491); absent: no accounts set (it belongs to no account)
 }
 
 export function usageFile(stateDir: string): string {

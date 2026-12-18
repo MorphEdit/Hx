@@ -7,6 +7,9 @@ export interface AgentCli {
   bin(config: Config): string; // the binary to spawn; claude: config.claudeBin
   args(o: TurnOptions): string[]; // argv for one headless turn
   env?(o: TurnOptions, parent: NodeJS.ProcessEnv): Record<string, string>; // added to the turn's env (below TurnOptions.env)
+  // the env that runs a session on the account whose config folder is `configDir` (#491); unset: the CLI has no
+  // accounts, and hx ignores `accounts` for it
+  accountEnv?(configDir: string): Record<string, string>;
   turn(o: TurnOptions): AgentTurn; // fresh parser state for one turn
   interactiveArgs(model: string, effort: string | undefined, prompt: string): string[]; // for hx grill / hx issue
 }

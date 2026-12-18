@@ -13,9 +13,10 @@ import { emptyUsage, runGoal, runTurn, type GoalResult, type RateLimit } from '.
 import { clearSetupRecord, readSetupRecord, setupLine, setupNote, setupWorktree, writeSetupRecord, type SetupResult } from './setup.ts';
 import { agentFor, type AgentCli } from './agents/index.ts';
 import { clearLive, otherRunner, pidAlive, readLive, readPause, writeLive, type LiveSession, type LiveState } from './runstate.ts';
-import { fmt, recordUsage, totalTokens } from './usage.ts';
+import { fmt, readUsage, recordUsage, totalTokens } from './usage.ts';
 import { testMatcher, turnTiming, type TurnTiming } from './timing.ts';
-import { actionBudget, budgetFilter, newSkipLines, readBudget, readBudgetWindows, readingOf, recordReading, type Budget } from './budget.ts';
+import { actionBudget, budgetFilter, budgetFilterAccounts, budgetOf, newSkipLines, readBudget, readBudgetWindows, readingOf, readReadings, recordReading, type Budget } from './budget.ts';
+import { accountDir, accountPicker, recordReading as recordAccountReading, runAccounts, startAccounts, type Account } from './accounts.ts';
 import { healthPass, renderResult } from './health.ts';
 import { appendGateRun, fmtDuration, gateIssueBody, gateIssueTitle, readGate, readGateRuns, remoteSha, remoteTree, runGate, slowGateWarning, treeOf, writeGate, type GateResult } from './gate.ts';
 import { run as runCmd } from './exec.ts';
@@ -227,7 +228,11 @@ interface WorkContext {
   signal: AbortSignal; // aborted = stop now (Ctrl+C, pause --now): checkpoint and hand back
   started: (s: LiveSession) => void;
   progress: (key: string, turn: number, tokens: number) => void;
-  rateLimit: (rl: RateLimit) => void;
+  rateLimit: (rl: RateLimit, account?: Account) => void; // account: the session's (accounts set): the reading is its account's too
+  // the account a new session runs on (#491): `prefer` (the budget gate's fit) when still eligible, else the picker's
+  // first; absent or undefined: no accounts, the session's env gets no CLAUDE_CONFIG_DIR
+  pickAccount?: (prefer?: string) => Account | undefined;
+  account?: (key: string, name: string) => void; // the live session `key` now runs on account `name`
   merged?: (testCommand?: string) => void; // a PR reached the default branch: the CI gate re-tests it
   mainGate?: () => Promise<{ last?: GateResult; fixIssue?: number }>; // the gate's result for the default branch as it is now (gate off: none)
   trusted: Set<string>; // this run's trusted set: only their comments count in hx's own logic; passed to every session as HX_TRUSTED
@@ -365,6 +370,9 @@ async function pool(p: Project, o: PoolOptions): Promise<number> {
   if (badConcurrency) { log(`STOPPED: ${badConcurrency}`); return 2; }
   const badReuse = reuseTestedTreesError(c.reuseTestedTrees);
   if (badReuse) { log(`STOPPED: ${badReuse}`); return 2; }
+  // accounts (#491): hx run's start refused an invalid list or no existing folder already; a direct call is checked here
+  const startAcc = startAccounts(c);
+  if ('error' in startAcc) { log(`STOPPED: ${startAcc.error.replace(/^hx run: /, '')}`); return 2; }
   // who may put work on the board: looked up once per run; without it nothing is read or claimed
   let trusted: Set<string>, login: string;
   try { login = await gh.ghLogin(); trusted = trustedSet(login, c.trustedAuthors ?? []); } catch (e: any) { log(`STOPPED: ${e.message}`); return 2; }
@@ -414,6 +422,11 @@ async function pool(p: Project, o: PoolOptions): Promise<number> {
   const models = roleModelMap(c);
   const differ = formatRoleModels(models, c);
   if (differ) log(`models: ${differ}`);
+
+  // the accounts sessions run on (#491): none without accounts or on an agent CLI that has none (one line)
+  const accounts = runAccounts(startAcc.accounts, agent, process.env, (l) => log(l));
+  const picker = accountPicker(accounts, c.usagePauseAt, (l) => log(l));
+  let noAccountLogged = false; // every account folder is gone: logged once until one is back
 
   // Ctrl+C (o.signal) and `hx pause --now` both stop running sessions with a checkpoint
   const stop = new AbortController();
@@ -775,6 +788,7 @@ A human needs to look: fix the cause, then remove the \`${c.labels.blocked}\` la
       // the board is still empty: nothing claimable after the pass
       const pl = await readPlan(p, trusted, new Set(inFlight.keys()));
       if (inFlight.size || claimable(pl.actions, { only: o.only, gateRed: gateRed(), fixIssue: gs.fixIssue }).length) return false;
+      if (accounts.length && !picker.order().length) return false; // every account folder is gone (#491)
       const slot = fleetDir ? acquireSlot(fleetDir, fleetCap, { pid: process.pid, repo: c.repo, issue: 0 }) : null;
       if (fleetDir && slot === null) return false;
       const range = `${d.since}..${head}`;
@@ -880,6 +894,10 @@ A human needs to look: fix the cause, then remove the \`${c.labels.blocked}\` la
     agent,
     workersTarget: () => (auto ? targetState.target : o.workers),
     started: (s) => { live.sessions.push(s); save(); },
+    ...(accounts.length ? {
+      pickAccount: (prefer?: string) => picker.pick(prefer),
+      account: (key: string, name: string) => { const s = live.sessions.find((x) => x.key === key); if (s) { s.account = name; save(); } },
+    } : {}),
     testEnv: () => testEnv(sessionsNow() + (gateRunning ? 1 : 0)), // the session is in flight already
     merged: (testCommand) => {
       if (testCommand && !gs.command) { gs.command = testCommand; writeGate(p.stateDir, gs); }
@@ -894,15 +912,19 @@ A human needs to look: fix the cause, then remove the \`${c.labels.blocked}\` la
       return { last: gs.last, fixIssue: gs.fixIssue };
     },
     progress: (key, turn, tokens) => { const s = live.sessions.find((x) => x.key === key); if (s) { s.turn = turn; s.tokens = tokens; save(); } },
-    rateLimit: (rl) => {
-      live.rateLimit = { ...rl, at: new Date().toISOString() }; save();
+    rateLimit: (rl, account) => {
+      live.rateLimit = { ...rl, at: new Date().toISOString(), ...(account ? { account: account.name } : {}) }; save();
       const high = rl.utilization !== undefined ? rl.utilization >= c.usagePauseAt : rl.status === 'allowed_warning';
       if (high && rl.status !== 'rejected')
         holdUntil(rl.resetsAt ? rl.resetsAt * 1000 : Date.now() + 30 * 60_000,
           `usage ${rl.utilization !== undefined ? Math.round(rl.utilization * 100) + '%' : 'warning'} on the ${rl.type ?? 'current'} window`);
       // a usage-window reading for the budget gate; failing to record it never stops the run
-      const reading = readingOf(rl, new Date());
+      const reading = readingOf(rl, new Date(), account?.name);
       if (reading) try { if (recordReading(p.stateDir, reading)) showBudget(); } catch (e) { log(`could not record a usage reading: ${(e as Error).message}`); }
+      // the session's account state (machine-wide, #490) gets the reading too
+      if (account && typeof rl.utilization === 'number' && typeof rl.resetsAt === 'number' && rl.type)
+        try { recordAccountReading(account, rl.type, { utilization: rl.utilization, resetsAt: rl.resetsAt }); }
+        catch (e) { log(`could not record the reading of account ${account.name}: ${(e as Error).message}`); }
     },
   };
   const checkPause = () => {
@@ -954,6 +976,7 @@ A human needs to look: fix the cause, then remove the \`${c.labels.blocked}\` la
       const held = Date.now() < (live.pausedUntil ?? 0) || githubLowNow();
       let slotBlocked = false; // no fleet slot free: no more sessions this pass, look again within 5 s
       let budgetBlocked = false; // the budget gate skipped an action: wait for a reading or a reset instead of finishing
+      let fitOn = new Map<Action, string>(); // accounts and the budget gate: the account each action fits on
       if (!held && !live.draining) {
         if (auto) decideWorkers(); // one reading per board read, before this pass's claims
         try {
@@ -969,8 +992,15 @@ A human needs to look: fix the cause, then remove the \`${c.labels.blocked}\` la
           if (gateRed() && !gateRunning && !fixing && gs.last && (await remoteSha(p.root, c.defaultBranch)) !== gs.last.sha) void gateCheck();
           actions = claimable(pl.actions, { only: o.only, gateRed: gateRed(), fixIssue: gs.fixIssue }).filter((a) => !crashWaiting(a));
           if (c.budgetGate) {
-            // the files are read once per pass; a skipped action is looked at again next pass
-            const g = budgetFilter(actions.filter((a) => !isEngine(a)), readBudget(p.stateDir, c, new Date()));
+            // the files are read once per pass; a skipped action is looked at again next pass. With accounts: each
+            // action on the accounts in pick order, claimed on the first it fits (#491)
+            const now = new Date();
+            let g: { claim: Action[]; skipped: ReturnType<typeof budgetFilter>['skipped']; on?: Map<Action, string> };
+            if (accounts.length) {
+              const readings = readReadings(p.stateDir), usage = readUsage(p.stateDir);
+              g = budgetFilterAccounts(actions.filter((a) => !isEngine(a)), picker.order().map((x) => ({ name: x.name, budget: budgetOf(readings, usage, c, now, x.name) })));
+            } else g = budgetFilter(actions.filter((a) => !isEngine(a)), readBudget(p.stateDir, c, now));
+            fitOn = g.on ?? new Map();
             actions = actions.filter((a) => isEngine(a) || g.claim.includes(a));
             budgetBlocked = g.skipped.length > 0;
             for (const l of newSkipLines(g.skipped, budgetLogged)) log(l);
@@ -994,11 +1024,17 @@ A human needs to look: fix the cause, then remove the \`${c.labels.blocked}\` la
         const full = auto ? !mayClaim({ sessions: inFlight.size, gateRunning: gateRunning !== null, target: targetState.target, minWorkers: c.minWorkers, ceiling: o.workers })
           : inFlight.size >= o.workers;
         if (full || slotBlocked) continue; // engine steps further down still run
+        // accounts: no session starts while every account folder is gone (#491)
+        if (accounts.length && !picker.order().length) {
+          if (!noAccountLogged) { noAccountLogged = true; log('accounts: no account folder exists — no new claims until one is back'); }
+          slotBlocked = true; continue;
+        }
+        noAccountLogged = false;
         const slot = fleetDir ? acquireSlot(fleetDir, fleetCap, { pid: process.pid, repo: c.repo, issue: target(a) }) : null;
         if (fleetDir && slot === null) { slotBlocked = true; continue; }
         idleLogged = false;
         const key = keyOf(a);
-        const task = work(p, a, ctx).then((r) => {
+        const task = work(p, a, ctx, fitOn.get(a)).then((r) => {
           if (r?.stopReason === 'limited') {
             holdUntil(r.last?.limited?.resetsAt ? r.last.limited.resetsAt * 1000 : Date.now() + 30 * 60_000, 'usage limit reached');
           } else if (r?.stopReason === 'fatal') {
@@ -1128,21 +1164,24 @@ async function selfReview(p: Project, ctx: WorkContext, o: { range: string; head
     const eventLog = path.join(logDir, 'selfreview.jsonl');
     let tokens = 0;
     const turnEvents: unknown[] = []; // this turn's events, for its test time
+    const acct = ctx.pickAccount?.(); // its account (#491), as for every session
+    if (acct) { ctx.account?.(SELFREVIEW_KEY, acct.name); log(`self-review: account ${acct.name}`); }
     return await runGoal({
       agent, bin: agent.bin(c), cwd: wt.dir, model: m.model, effort: m.effort, extraArgs: workerArgs(c), timeoutMs: c.turnTimeoutMinutes * 60_000,
       stallMs: c.stallMinutes * 60_000, sweepRoot: c.worktreeRoot,
       prompt: appendSkills(render(readFileSync(path.join(PROMPTS, 'selfreview.md'), 'utf8'), v), skills, PROMPTS),
       continuePrompt: render(readFileSync(path.join(PROMPTS, 'continue.md'), 'utf8'), v),
       promise: SELFREVIEW_PROMISE, maxIterations: c.maxIterations, signal: ctx.signal,
-      env: rtddEnv({ ...trustedEnv(ctx.trusted), ...sessionTestEnv(ctx, p) }, skills.some((s) => s.name === 'rtdd'), effectiveRtddBin(c)),
+      env: rtddEnv({ ...trustedEnv(ctx.trusted), ...sessionTestEnv(ctx, p), ...(acct && agent.accountEnv ? agent.accountEnv(accountDir(acct)) : {}) },
+        skills.some((s) => s.name === 'rtdd'), effectiveRtddBin(c)),
       onEvent: (ev) => { appendFileSync(eventLog, JSON.stringify(ev) + '\n'); turnEvents.push(ev); },
-      onRateLimit: (rl) => ctx.rateLimit(rl),
+      onRateLimit: (rl) => ctx.rateLimit(rl, acct),
       onTurn: (i, sessionId, t) => {
         tokens += totalTokens(t.usage);
         ctx.progress(SELFREVIEW_KEY, i, tokens);
         recordUsage(p.stateDir, { ts: new Date().toISOString(), issue: 0, role, sessionId, iteration: i, model: m.model,
           ...(t.actualModel ? { actualModel: t.actualModel } : {}), ok: t.ok, usage: t.usage, costUsd: t.costUsd, durationMs: t.durationMs, numTurns: t.numTurns,
-          ...testTiming(p, turnEvents.splice(0), t.durationMs), workersTarget: ctx.workersTarget() });
+          ...testTiming(p, turnEvents.splice(0), t.durationMs), workersTarget: ctx.workersTarget(), ...(acct ? { account: acct.name } : {}) });
         log(`${role} turn ${i}: ${t.ok ? 'ok' : 'error'} · ${fmt(totalTokens(t.usage))} tokens (${fmt(t.usage.output)} out) · ${Math.round(t.durationMs / 1000)}s${t.error ? ` · ${t.error.slice(0, 160)}` : ''}`);
       },
     });
@@ -1220,7 +1259,8 @@ async function inlineIssue(repo: string, n: number, trusted: Set<string>): Promi
 `, ISSUE_STEP: step(b) };
 }
 
-async function work(p: Project, a: SessionAction, ctx: WorkContext): Promise<GoalResult | undefined> {
+/** `prefer`: the account the budget gate found the action fits on (accounts set): its sessions run there while it is eligible. */
+async function work(p: Project, a: SessionAction, ctx: WorkContext, prefer?: string): Promise<GoalResult | undefined> {
   const c = p.config;
   const n = target(a);
   const title = a.title;
@@ -1338,6 +1378,7 @@ async function work(p: Project, a: SessionAction, ctx: WorkContext): Promise<Goa
   const eventLog = path.join(logDir, `${a.kind === 'impl' ? 'issue' : a.kind}-${n}.jsonl`);
   let sessionTokens = 0;
   let env: Record<string, string> = trustedEnv(ctx.trusted); // each role session's, set as it starts: its checkpoint turn reuses it
+  let account: Account | undefined; // the account of the role session that ran last (accounts set): its checkpoint turn's too
   const agent = ctx.agent ?? agentFor(c.agentCli);
   /** One role session (a fresh Claude session with its Ralph loop), logged and counted. */
   const goal = (role: string, cwd: string, promptFile: string, promise: string, extra: Record<string, string | number> = {}, altPromise?: string) => {
@@ -1347,7 +1388,10 @@ async function work(p: Project, a: SessionAction, ctx: WorkContext): Promise<Goa
     const m = roleModel(c, role);
     let mismatched = false;
     const turnEvents: unknown[] = []; // this turn's events, for its test time
-    env = { ...trustedEnv(ctx.trusted), ...sessionTestEnv(ctx, p) };
+    // the session's account (#491), picked as it starts: its CLAUDE_CONFIG_DIR, named in live.json, the log and usage
+    const acct = account = ctx.pickAccount?.(prefer);
+    env = { ...trustedEnv(ctx.trusted), ...sessionTestEnv(ctx, p), ...(acct && agent.accountEnv ? agent.accountEnv(accountDir(acct)) : {}) };
+    if (acct) { ctx.account?.(key, acct.name); log(`${role} session: account ${acct.name}`, n); }
     return runGoal({
       agent, bin: agent.bin(c), cwd, model: m.model, effort: m.effort, extraArgs: workerArgs(c), timeoutMs: c.turnTimeoutMinutes * 60_000,
       stallMs: c.stallMinutes * 60_000, sweepRoot: c.worktreeRoot,
@@ -1356,13 +1400,13 @@ async function work(p: Project, a: SessionAction, ctx: WorkContext): Promise<Goa
       promise, altPromise, maxIterations: c.maxIterations, signal: ctx.signal,
       env: rtddEnv(env, skills.some((s) => s.name === 'rtdd'), effectiveRtddBin(c)),
       onEvent: (ev) => { appendFileSync(eventLog, JSON.stringify(ev) + '\n'); turnEvents.push(ev); },
-      onRateLimit: (rl) => ctx.rateLimit(rl),
+      onRateLimit: (rl) => ctx.rateLimit(rl, acct),
       onTurn: (i, sessionId, t) => {
         sessionTokens += totalTokens(t.usage);
         ctx.progress(key, i, sessionTokens);
         recordUsage(p.stateDir, { ts: new Date().toISOString(), issue: n, role, sessionId, iteration: i, model: m.model,
           ...(t.actualModel ? { actualModel: t.actualModel } : {}), ok: t.ok, usage: t.usage, costUsd: t.costUsd, durationMs: t.durationMs, numTurns: t.numTurns,
-          ...testTiming(p, turnEvents.splice(0), t.durationMs), workersTarget: ctx.workersTarget() });
+          ...testTiming(p, turnEvents.splice(0), t.durationMs), workersTarget: ctx.workersTarget(), ...(acct ? { account: acct.name } : {}) });
         if (t.actualModel && !mismatched && !modelMatches(m.model, t.actualModel)) {
           mismatched = true; // once per session; the session goes on
           log(`model mismatch: ${role} asked ${m.model}, ran ${t.actualModel}`, n);
@@ -1426,7 +1470,7 @@ async function work(p: Project, a: SessionAction, ctx: WorkContext): Promise<Goa
   const saveTimedOut = async (r: GoalResult, summary: string) => {
     const notes = async () => (await gh.commentBodies(c.repo, n, ctx.trusted).catch(() => [] as string[])).filter((b) => b.trimStart().startsWith(HANDOFF_MARKER)).length;
     const before = await notes();
-    await checkpoint(p, agent, n, 'impl', r.sessionId, wt.dir, vars, eventLog, env, ctx.workersTarget);
+    await checkpoint(p, agent, n, 'impl', r.sessionId, wt.dir, vars, eventLog, env, ctx.workersTarget, account?.name);
     const saved = await saveWip(wt.dir, n, c.defaultBranch);
     if (saved.committed) log(`timed out: hx committed the WIP (wip: checkpoint (#${n}))`, n);
     if (saved.error !== undefined) return fail(r, `the impl turn timed out (${goalFailure(r)}); the ${saved.step} of its WIP failed: ${saved.error}`, summary,
@@ -1719,7 +1763,7 @@ async function work(p: Project, a: SessionAction, ctx: WorkContext): Promise<Goa
     const r = await goal(a.kind, wt.dir, `${a.kind}.md`, promise, a.kind === 'impl' ? await inlineIssue(c.repo, n, ctx.trusted) : {}, askPromise);
     const summary = `${r.iterations} turn(s), ${fmt(totalTokens(r.usage))} tokens`;
     if (r.promiseSeen === 'alt') return askOwner(r, summary);
-    if (r.stopReason === 'aborted' && a.kind === 'impl' && r.iterations > 0) await checkpoint(p, agent, n, 'impl', r.sessionId, wt.dir, vars, eventLog, env, ctx.workersTarget);
+    if (r.stopReason === 'aborted' && a.kind === 'impl' && r.iterations > 0) await checkpoint(p, agent, n, 'impl', r.sessionId, wt.dir, vars, eventLog, env, ctx.workersTarget, account?.name);
     if (stopped(r)) return handBack(r, summary);
     if (a.kind === 'impl' && await timedOutOpen(r)) return saveTimedOut(r, summary);
     const why = await verify(p, a, n, ctx.trusted, before);
@@ -1760,7 +1804,7 @@ async function work(p: Project, a: SessionAction, ctx: WorkContext): Promise<Goa
       r = await goal('impl', wt.dir, 'impl.md', promise, { ...extra, ...(await inlineIssue(c.repo, n, ctx.trusted)) }, askPromise);
       summary = `${fmt(sessionTokens)} tokens so far`;
       if (r.promiseSeen === 'alt') return askOwner(r, summary);
-      if (r.stopReason === 'aborted' && r.iterations > 0) await checkpoint(p, agent, n, 'impl', r.sessionId, wt.dir, vars, eventLog, env, ctx.workersTarget);
+      if (r.stopReason === 'aborted' && r.iterations > 0) await checkpoint(p, agent, n, 'impl', r.sessionId, wt.dir, vars, eventLog, env, ctx.workersTarget, account?.name);
       if (stopped(r)) return handBack(r, summary);
       if (await timedOutOpen(r)) return saveTimedOut(r, summary);
       // the owner's answer left nothing to build: the implementer closed the issue with a comment, no PR
@@ -2025,7 +2069,7 @@ function testTiming(p: Project, events: unknown[], durationMs: number): TurnTimi
  * WIP and leave a handoff comment, so the next session picks up where this one stopped.
  */
 async function checkpoint(p: Project, agent: AgentCli, n: number, role: string, sessionId: string, cwd: string, vars: Record<string, string | number>, eventLog: string,
-  env: Record<string, string>, workersTarget: () => number): Promise<void> {
+  env: Record<string, string>, workersTarget: () => number, account?: string): Promise<void> {
   const c = p.config;
   const m = roleModel(c, role); // the resumed session's model and effort
   log('checkpointing: committing WIP and writing a handoff note…', n);
@@ -2036,7 +2080,7 @@ async function checkpoint(p: Project, agent: AgentCli, n: number, role: string, 
     onEvent: (ev) => { appendFileSync(eventLog, JSON.stringify(ev) + '\n'); turnEvents.push(ev); } });
   recordUsage(p.stateDir, { ts: new Date().toISOString(), issue: n, role: 'checkpoint', sessionId, iteration: 0, model: m.model,
     ...(t.actualModel ? { actualModel: t.actualModel } : {}), ok: t.ok, usage: t.usage, costUsd: t.costUsd, durationMs: t.durationMs, numTurns: t.numTurns,
-    ...testTiming(p, turnEvents.splice(0), t.durationMs), workersTarget: workersTarget() });
+    ...testTiming(p, turnEvents.splice(0), t.durationMs), workersTarget: workersTarget(), ...(account ? { account } : {}) });
   log(t.ok ? `checkpoint saved (${fmt(totalTokens(t.usage))} tokens)` : `checkpoint failed: ${t.error?.slice(0, 160)} — the worktree still has the work`, n);
 }
 

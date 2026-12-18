@@ -11,6 +11,7 @@ import {
   accountDir, accountsRule, accountsSet, accountsSharedFile, accountsStateDir, accountStateFile, accountUse, backupsDir, blockedUntil,
   expandHome, normPath, pickAccounts, readAccountHold, readAccountState, recordReading, resolvePath, samePath,
   sharedStoreDir, startAccounts, writeAccountHold, writeAccountState, type Account, type AccountState,
+  accountPicker, runAccounts,
 } from '../src/accounts.ts';
 import { DEFAULTS } from '../src/config.ts';
 
@@ -227,4 +228,87 @@ test('accountsSet: unset, null and [] are "no accounts"; a list with one entry (
   for (const v of [undefined, null, []]) assert.equal(accountsSet(v), false, String(v));
   for (const v of [[{ name: 'a', configDir: '~/x' }], [{}], 'x', {}]) assert.equal(accountsSet(v), true, JSON.stringify(v));
   assert.deepEqual(startAccounts({ accounts: null as any }), { accounts: [], skipped: [] });
+});
+
+// --- a run's accounts and the pick before each session (#491) ---
+
+const B1: Account = { name: 'acc1', configDir: '~/.claude-acc1' }, B2: Account = { name: 'acc2', configDir: '~/.claude-acc2' };
+const T491 = 1_800_000_000_000;
+const st491 = (u5: number, u7 = 0, hold?: number): AccountState => ({ configDir: 'x', windows: {
+  five_hour: { utilization: u5, resetsAt: T491 / 1000 + 3600, at: T491 }, seven_day: { utilization: u7, resetsAt: T491 / 1000 + 7 * 86400, at: T491 } },
+  ...(hold ? { hold: { until: hold, reason: 'r' } } : {}) });
+
+test('runAccounts: none without accounts; non-claude ignores them with one line; the shell\'s CLAUDE_CONFIG_DIR is one line', E2E, () => {
+  const lines: string[] = [];
+  const log = (l: string) => lines.push(l);
+  const withAcc = { name: 'claude', accountEnv: () => ({}) };
+  assert.deepEqual(runAccounts([], withAcc, { CLAUDE_CONFIG_DIR: 'x' }, log), []);
+  assert.deepEqual(lines, [], 'no accounts: no line, even with the shell variable set');
+  assert.deepEqual(runAccounts([B1, B2], withAcc, {}, log), [B1, B2]);
+  assert.deepEqual(lines, []);
+  assert.deepEqual(runAccounts([B1], { name: 'other' }, { CLAUDE_CONFIG_DIR: 'x' }, log), []);
+  assert.deepEqual(lines, ['accounts: ignored — agentCli is other, accounts work with claude only']);
+  lines.length = 0;
+  assert.deepEqual(runAccounts([B1], withAcc, { CLAUDE_CONFIG_DIR: 'C:\shell' }, log), [B1]);
+  assert.deepEqual(lines, ['accounts: CLAUDE_CONFIG_DIR is set in this shell (C:\shell) — each session gets its account\'s folder instead']);
+});
+
+test('claude agent: an account\'s env is CLAUDE_CONFIG_DIR = its folder', E2E, async () => {
+  const { claude } = await import('../src/agents/claude.ts');
+  assert.deepEqual(claude.accountEnv!('D:\a'), { CLAUDE_CONFIG_DIR: 'D:\a' });
+});
+
+test('accountPicker: the less used account first; prefer when still eligible; a blocked account after the eligible ones', E2E, () => {
+  const states: Record<string, AccountState> = { acc1: st491(0.6), acc2: st491(0.1, 0.2) };
+  const p = accountPicker([B1, B2], 0.9, () => {}, { exists: () => true, state: (a) => states[a.name], now: () => T491 });
+  assert.deepEqual(p.order().map((a) => a.name), ['acc2', 'acc1']);
+  assert.equal(p.pick()?.name, 'acc2');
+  assert.equal(p.pick('acc1')?.name, 'acc1', 'the budget gate\'s fit wins while eligible');
+  states.acc1 = st491(0.95); // at usagePauseAt: not eligible
+  assert.equal(p.pick('acc1')?.name, 'acc2');
+  states.acc2 = st491(0.1, 0, T491 + 60_000); // held too: none eligible, the one free first leads
+  assert.deepEqual(p.order().map((a) => a.name), ['acc2', 'acc1']);
+  assert.equal(p.pick()?.name, 'acc2');
+});
+
+test('accountPicker: a folder deleted while hx runs is skipped with one line, again after it came back and went', E2E, () => {
+  const lines: string[] = [];
+  const there = new Set([accountDir(B1), accountDir(B2)]);
+  const p = accountPicker([B1, B2], 0.9, (l) => lines.push(l), { exists: (d) => there.has(d), state: () => st491(0), now: () => T491 });
+  assert.equal(p.pick()?.name, 'acc1');
+  there.delete(accountDir(B1));
+  assert.equal(p.pick()?.name, 'acc2');
+  assert.equal(p.pick()?.name, 'acc2');
+  assert.deepEqual(p.order().map((a) => a.name), ['acc2']);
+  assert.deepEqual(lines, [`account acc1 skipped: its folder ${accountDir(B1)} no longer exists`]);
+  there.add(accountDir(B1));
+  assert.equal(p.pick()?.name, 'acc1');
+  there.delete(accountDir(B1)); there.delete(accountDir(B2));
+  assert.equal(p.pick(), undefined, 'no folder left: no account');
+  assert.equal(lines.length, 3);
+});
+
+test('accountPicker: reads the account state files (temporary hx home) when no lookup is given', E2E, () => {
+  for (const a of [B1, B2]) mkdirSync(accountDir(a), { recursive: true });
+  const reset = Math.floor(Date.now() / 1000) + 3600;
+  recordReading(B1, 'five_hour', { utilization: 0.7, resetsAt: reset });
+  recordReading(B2, 'five_hour', { utilization: 0.2, resetsAt: reset });
+  assert.equal(accountPicker([B1, B2], 0.9, () => {}).pick()?.name, 'acc2');
+  assert.ok(under(accountStateFile(B1.configDir), HOME));
+});
+
+test('docs: the guide\'s "Several Claude accounts" says how a session\'s account is chosen and where it shows', E2E, async () => {
+  const { docsText } = await import('./docs-text.ts');
+  const d = docsText();
+  const sec = d.slice(d.indexOf('## Several Claude accounts'), d.indexOf('## Agent CLIs'));
+  for (const w of ["How a session's account is chosen", 'CLAUDE_CONFIG_DIR', 'Where the account shows', 'impl session: account acc1',
+    '.hx/live.json', '.hx/usage.jsonl', 'usage-readings.jsonl', 'it fits no account', 'agentCli'])
+    assert.ok(sec.includes(w), w);
+});
+
+test('readAccountState: a state file that starts with a BOM is read', E2E, () => {
+  const a = { name: 'bom', configDir: '~/.claude-bom' };
+  mkdirSync(accountsStateDir(), { recursive: true });
+  writeFileSync(accountStateFile(a.configDir), '\uFEFF' + JSON.stringify({ windows: { five_hour: { utilization: 0.9, resetsAt: 4102444800, at: 1 } } }));
+  assert.equal(readAccountState(a.configDir).windows.five_hour?.utilization, 0.9);
 });

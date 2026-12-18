@@ -5,7 +5,8 @@ import assert from 'node:assert/strict';
 import { mkdtempSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { actionBudget, budgetFilter, budgetSkipKey, budgetSkipLine, newSkipLines, readBudget, type Budget } from '../src/budget.ts';
+import { actionBudget, budgetFilter, budgetFilterAccounts, budgetOf, budgetSkipKey, budgetSkipLine, newSkipLines, readBudget, readReadings, type Budget } from '../src/budget.ts';
+import { readUsage } from '../src/usage.ts';
 import { DEFAULTS } from '../src/config.ts';
 import { nextListing } from '../src/pool.ts';
 import { claimable, type Action } from '../src/state.ts';
@@ -119,4 +120,54 @@ test('readBudget reads both files once; newSkipLines logs a skip once', () => {
   const skipped = budgetFilter([review], b).skipped;
   assert.equal(newSkipLines(skipped, logged).length, 1);
   assert.deepEqual(newSkipLines(skipped, logged), []);
+});
+
+// --- with accounts (#491) ---
+
+/** writeBudget's state dir with every reading and usage record tagged with `account`. */
+function tagged(used: number, account: string) {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'hx-budget-'));
+  writeBudget(dir, { used, resetsAt: future, now });
+  return { readings: readReadings(dir).map((r) => ({ ...r, account })), usage: readUsage(dir).map((u) => ({ ...u, sessionId: `${account}-${u.sessionId}`, account })) };
+}
+const C = { budgetMinPairs: DEFAULTS.budgetMinPairs, usagePauseAt: 0.9, audit: false };
+
+test('budgetOf: with an account, its readings calibrated against its usage records; the forecast from every record', () => {
+  const a = tagged(0.88, 'acc1'), b = tagged(0.5, 'acc2');
+  const readings = [...a.readings, ...b.readings], usage = [...a.usage, ...b.usage];
+  const b1 = budgetOf(readings, usage, C, now, 'acc1'), b2 = budgetOf(readings, usage, C, now, 'acc2');
+  assert.ok(b1.readings.every((r) => r.account === 'acc1') && b1.readings.length === 6);
+  assert.equal(Math.round(b1.calibration[0].usdPerPct! * 1e6) / 1e6, 1, 'only acc1\'s checkpoint costs between acc1\'s readings');
+  assert.equal(b1.usage.length, usage.length, 'the forecast reads every record');
+  assert.equal(Math.round(actionBudget(impl, b2).pct!), 3);
+  assert.ok(actionBudget(impl, b1).block && !actionBudget(impl, b2).block);
+  // without an account: today's budget over every line
+  assert.equal(budgetOf(readings, usage, C, now).readings.length, 12);
+});
+
+test('budgetFilterAccounts: an action that does not fit the first account is claimed on the next it fits; engine steps on none', () => {
+  const a = tagged(0.88, 'acc1'), b = tagged(0.5, 'acc2');
+  const readings = [...a.readings, ...b.readings], usage = [...a.usage, ...b.usage];
+  const budgets = ['acc1', 'acc2'].map((name) => ({ name, budget: budgetOf(readings, usage, C, now, name) }));
+  const g = budgetFilterAccounts([impl, review, close], budgets);
+  assert.deepEqual(kinds(g.claim), ['impl#12', 'review#5', 'close-prd#6']);
+  assert.equal(g.on.get(impl), 'acc2');
+  assert.equal(g.on.get(review), 'acc2'); // 7% on acc2's 50%
+  assert.equal(g.on.has(close), false);
+  assert.deepEqual(g.skipped, []);
+  // the first account that fits wins
+  const g2 = budgetFilterAccounts([impl], [...budgets].reverse());
+  assert.equal(g2.on.get(impl), 'acc2');
+});
+
+test('budgetFilterAccounts: skipped only when it fits no account, with the first account\'s block; the line names it', () => {
+  const a = tagged(0.88, 'acc1'), b = tagged(0.89, 'acc2');
+  const readings = [...a.readings, ...b.readings], usage = [...a.usage, ...b.usage];
+  const g = budgetFilterAccounts([impl], ['acc1', 'acc2'].map((name) => ({ name, budget: budgetOf(readings, usage, C, now, name) })));
+  assert.deepEqual(g.claim, []);
+  assert.equal(g.skipped.length, 1);
+  assert.equal(g.skipped[0].block.account, 'acc1');
+  assert.equal(budgetSkipLine(impl, g.skipped[0].block), 'budget: not starting #12 impl — needs ~3% of five_hour, 88% used, cap 90% on acc1; it fits no account');
+  // no accounts to try: claimed, as an uncalibrated budget would be
+  assert.deepEqual(kinds(budgetFilterAccounts([impl], []).claim), ['impl#12']);
 });

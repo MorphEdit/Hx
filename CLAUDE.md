@@ -24,6 +24,7 @@ roadmap and the agreed order of the next features) before changing anything.
   `jobobject.ts` the Windows Job Object of `hx run` (#493): the PowerShell helper that puts the runner in a kill-on-close job, the one line when it cannot, the hold after a self-update ·
   `prompts.ts` a role prompt rendered with its shared parts (`{{HOSTILE_INPUTS}}` from `prompts/hostile-inputs.md`) ·
   `fleet.ts` `hx fleet`: ~/.hx/fleet.json, file slots (shared worker cap), hold.json (shared usage hold), the child runners
+  · `accounts.ts` several Claude accounts (PRD #487): the config, the one path resolver, ~/.hx/accounts/ state, the picker and a run's pick before each session (CLAUDE_CONFIG_DIR through `AgentCli.accountEnv`)
 - `prompts/` — one per role (`impl`, `decompose`, `review`, `continue`, `checkpoint`, `grill`, `issue`, `audit`, `critic`, `revise`, `security`, `triage`, `size`, `selfreview`, `bar`, `bar-judge`), `{{VAR}}` placeholders; `skills` holds the note appended after a skill (`prompts/skills/<name>.md`, inserted verbatim, never rendered); `hostile-inputs` the hostile-input list impl and audit both place with `{{HOSTILE_INPUTS}}` (#483)
 - `bin/` — `hx.mjs` the entry (Node check first, then `install` / `update` or the type-strip hook and `src/cli.ts`) ·
   `install.mjs` the `npx github:MorphEdit/Hx install` / `hx update` installer (ends with the checks of `src/doctor.ts`) · `node-check.mjs` · `strip-hook.mjs`

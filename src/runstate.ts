@@ -21,6 +21,7 @@ export interface LiveSession {
   since: string; // ISO time the session started
   turn: number;
   tokens: number;
+  account?: string; // the Claude account its current session runs on (#491); absent without accounts
 }
 
 export interface LiveState {
@@ -32,7 +33,7 @@ export interface LiveState {
   pausedUntil?: number; // ms epoch: no claims before this (usage limit)
   pauseReason?: string;
   draining?: boolean;
-  rateLimit?: RateLimit & { at: string };
+  rateLimit?: RateLimit & { at: string; account?: string }; // account: whose reading it is (accounts set)
   skills?: Record<string, string[]>; // role → names of the skills its prompt gets
   models?: Record<string, { model: string; effort: string }>; // every known role → the model and effort its sessions run with
   gate?: { ok: boolean; sha: string; at: string; fixIssue?: number };

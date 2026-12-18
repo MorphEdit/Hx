@@ -116,6 +116,7 @@ export const claude: AgentCli = {
   args: (o) => ['-p', '--output-format', 'stream-json', '--verbose', '--permission-mode', 'bypassPermissions',
     '--model', o.model, ...(o.effort ? ['--effort', o.effort] : []), ...(o.resume ? ['--resume', o.sessionId] : ['--session-id', o.sessionId]), ...o.extraArgs],
   env: (o, parent) => shellEnv(o.timeoutMs, parent),
+  accountEnv: (configDir) => ({ CLAUDE_CONFIG_DIR: configDir }), // an account is a Claude config folder (PRD #487)
   turn: claudeTurn,
   // an interactive session the user talks to: none of the worker flags (-p, stream-json, bypassPermissions, the lean set)
   interactiveArgs: (model, effort, prompt) => ['--model', model, ...(effort ? ['--effort', effort] : []), prompt],

@@ -59,6 +59,12 @@
 // FAKE_CLAUDE_HOLD=<file>: an implement turn (not a checkpoint) of an issue whose body says HOLD writes HX_FAKE_DIR/held-<n>,
 // then waits (polling every 50 ms) until <file> exists: the session runs until the test releases it.
 // FAKE_CLAUDE_START_MS delays the stall mode's start, as a slow node startup on a loaded machine does.
+// CLAUDE_CONFIG_DIR (#491): the account folder a session runs on. <that folder>/fake-answer.json scripts the account's
+// answers: {"answer":"allowed","utilization":0.3,"window":"five_hour","resetsAt":N} reports that reading on every turn,
+// then the turn goes on as usual; {"answer":"rejected","resetsAt":N} ends the turn at its usage limit (as
+// FAKE_CLAUDE_MODE=limit, with that resetsAt); {"answer":"401"} ends it with an auth failure (API 401) before anything ran.
+// FAKE_CLAUDE_SPAWNS=<file>: each turn's process appends {sid, account, configDir, start, end} (ms) as it exits;
+// account: the folder's base name, null (and configDir null) without CLAUDE_CONFIG_DIR.
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { appendFileSync, existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
@@ -102,6 +108,13 @@ if (session) {
   process.exit(0);
 }
 
+const configDir = process.env.CLAUDE_CONFIG_DIR || null;
+const account = configDir ? path.basename(configDir) : null;
+const answer = (() => { try { return configDir ? JSON.parse(readFileSync(path.join(configDir, 'fake-answer.json'), 'utf8')) : null; } catch { return null; } })();
+if (process.env.FAKE_CLAUDE_SPAWNS) {
+  const start = Date.now();
+  process.on('exit', () => appendFileSync(process.env.FAKE_CLAUDE_SPAWNS, JSON.stringify({ sid, account, configDir, start, end: Date.now() }) + '\n'));
+}
 let prompt = '';
 if (process.env.FAKE_CLAUDE_TIMES) {
   const start = Date.now();
@@ -136,6 +149,16 @@ process.stdin.on('data', (d) => (prompt += d)).on('end', () => {
     out({ type: 'result', subtype: 'error_during_execution', is_error: true, result: "You've hit your session limit", num_turns: 1, usage, total_cost_usd: 0 });
     return;
   }
+  if (answer?.answer === 'rejected') {
+    out({ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', resetsAt: Number(answer.resetsAt ?? 4102444800), rateLimitType: answer.window ?? 'five_hour' } });
+    out({ type: 'result', subtype: 'error_during_execution', is_error: true, result: "You've hit your session limit", num_turns: 0, usage, total_cost_usd: 0 });
+    return;
+  }
+  if (answer?.answer === '401') {
+    out({ type: 'result', subtype: 'success', is_error: true, api_error_status: 401, num_turns: 0, usage, total_cost_usd: 0,
+      result: 'Failed to authenticate. API Error: 401 {"type":"error","error":{"type":"authentication_error","message":"Invalid bearer token"}}' });
+    return;
+  }
   // the first prompt names the role and target; the continue prompt does not, so remember them
   const counter = path.join(process.env.HX_FAKE_DIR, `${sid}.json`);
   const st = existsSync(counter) ? JSON.parse(readFileSync(counter, 'utf8'))
@@ -147,7 +170,7 @@ process.stdin.on('data', (d) => (prompt += d)).on('end', () => {
   writeFileSync(path.join(process.env.HX_FAKE_DIR, `${sid}.prompt-${st.turns}.txt`), prompt);
   // the session's HX_TRUSTED, HX_TEST_CONCURRENCY, HX_TESTED_TREES, PATH, --model and --effort, for the tests of what every session gets
   writeFileSync(path.join(process.env.HX_FAKE_DIR, `${sid}.env-${st.turns}.json`), JSON.stringify({ role: st.role, checkpoint: /HX CHECKPOINT/.test(prompt), trusted: process.env.HX_TRUSTED ?? null,
-    testConcurrency: process.env.HX_TEST_CONCURRENCY ?? null, testedTrees: process.env.HX_TESTED_TREES ?? null, path: process.env.PATH ?? null,
+    testConcurrency: process.env.HX_TEST_CONCURRENCY ?? null, testedTrees: process.env.HX_TESTED_TREES ?? null, path: process.env.PATH ?? null, configDir,
     model: a.includes('--model') ? a[a.indexOf('--model') + 1] : null, effort: a.includes('--effort') ? a[a.indexOf('--effort') + 1] : null }));
   if (a.includes('--resume') !== st.turns > 1) { process.stderr.write('resume flag mismatch'); process.exit(4); }
   // FAKE_CLAUDE_NEED=<file>: a session's first turn fails unless the worktree setup wrote <file> in this cwd, holding the cwd
@@ -174,6 +197,9 @@ process.stdin.on('data', (d) => (prompt += d)).on('end', () => {
   if (process.env.FAKE_CLAUDE_RATE)
     out({ type: 'rate_limit_event', rate_limit_info: { status: 'allowed_warning', utilization: Number(process.env.FAKE_CLAUDE_RATE),
       resetsAt: Math.ceil(Date.now() / 1000) + Number(process.env.FAKE_CLAUDE_RESET_S ?? 2), rateLimitType: 'five_hour' } });
+  if (answer?.answer === 'allowed')
+    out({ type: 'rate_limit_event', rate_limit_info: { status: 'allowed', utilization: Number(answer.utilization ?? 0),
+      resetsAt: Number(answer.resetsAt ?? 4102444800), rateLimitType: answer.window ?? 'five_hour' } });
   // FAKE_CLAUDE_RATES=<entry>,<entry>,...: the first turn of a session reports one `allowed` event per entry,
   // `utilization[:window[:resetsAt]]` (window default five_hour, resetsAt default 4102444800); an empty utilization leaves it out
   if (process.env.FAKE_CLAUDE_RATES && st.turns === 1)
