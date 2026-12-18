@@ -52,7 +52,7 @@ function fakes(alive = false) {
       kill: async (pid: number) => { killed.push(pid); }, log: (l: string) => lines.push(l) } };
 }
 
-test('startup sweep: a dead runner — only the processes inside this repo\'s worktree root are killed and logged', async () => {
+test('startup sweep: a dead runner — only the processes inside this repo\'s worktree root are killed and logged', E2E, async () => {
   const f = fakes(false);
   const found = await sweepOrphans({ root, stateDir: repo({ pid: RUNNER, sessions: [] }), ...f.deps });
   assert.deepEqual(found.map((p) => p.pid), [201, 202]);
@@ -64,7 +64,7 @@ test('startup sweep: a dead runner — only the processes inside this repo\'s wo
   assert.ok(f.lines[2].endsWith(long.slice(0, 80)) && !f.lines[2].includes(long.slice(0, 81)), 'the first 80 characters only');
 });
 
-test('startup sweep: a live runner in live.json — nothing is listed or killed', async () => {
+test('startup sweep: a live runner in live.json — nothing is listed or killed', E2E, async () => {
   const f = fakes(true);
   assert.deepEqual(await sweepOrphans({ root, stateDir: repo({ pid: RUNNER, sessions: [] }), ...f.deps }), []);
   assert.deepEqual(f.killed, []);
@@ -72,7 +72,7 @@ test('startup sweep: a live runner in live.json — nothing is listed or killed'
   assert.equal(f.listed, 0);
 });
 
-test('startup sweep: no live.json, or one naming this process, is no runner alive', async () => {
+test('startup sweep: no live.json, or one naming this process, is no runner alive', E2E, async () => {
   for (const sd of [repo(), repo({ pid: SELF, sessions: [] }), repo({ nopid: true })]) {
     const f = fakes(true); // `alive` true for any pid: live.json's own pid (or its absence) decides
     await sweepOrphans({ root, stateDir: sd, ...f.deps });
@@ -80,7 +80,7 @@ test('startup sweep: no live.json, or one naming this process, is no runner aliv
   }
 });
 
-test('startup sweep: a failed listing, a failed kill or a missing root never throws', async () => {
+test('startup sweep: a failed listing, a failed kill or a missing root never throws', E2E, async () => {
   const lines: string[] = [];
   assert.deepEqual(await sweepOrphans({ root, stateDir: repo(), self: SELF, list: async () => { throw new Error('wmi busy'); },
     kill: async () => { throw new Error('x'); }, log: (l) => lines.push(l) }), []);
@@ -93,7 +93,7 @@ test('startup sweep: a failed listing, a failed kill or a missing root never thr
   assert.equal(g.listed, 0);
 });
 
-test('orphansOf: none while a runner is up; the match is strictly inside the root, never self or an ancestor', () => {
+test('orphansOf: none while a runner is up; the match is strictly inside the root, never self or an ancestor', E2E, () => {
   assert.deepEqual(orphansOf(procs, root, true, SELF), []);
   assert.deepEqual(orphansOf(procs, root, false, SELF).map((p) => p.pid), [201, 202]);
   assert.deepEqual(orphansOf(procs, root, false, 999).map((p) => p.pid), [50, 100, 201, 202], 'another self spares other pids');
@@ -102,7 +102,7 @@ test('orphansOf: none while a runner is up; the match is strictly inside the roo
   assert.equal(namesInside(`x "${path.join(root, 'i1')}"`, root), true);
 });
 
-test('runnerAlive: live.json\'s pid, alive and not this process', () => {
+test('runnerAlive: live.json\'s pid, alive and not this process', E2E, () => {
   assert.equal(runnerAlive(repo({ pid: RUNNER }), SELF, () => true), true);
   assert.equal(runnerAlive(repo({ pid: RUNNER }), SELF, () => false), false);
   assert.equal(runnerAlive(repo({ pid: SELF }), SELF, () => true), false);
@@ -111,7 +111,7 @@ test('runnerAlive: live.json\'s pid, alive and not this process', () => {
   assert.equal(runnerAlive(bad, SELF, () => true), false);
 });
 
-test('procName and orphanLines: the executable\'s name, a command line on one line', () => {
+test('procName and orphanLines: the executable\'s name, a command line on one line', E2E, () => {
   assert.equal(procName('"C:\\Program Files\\nodejs\\node.exe" a.mjs'), 'node.exe');
   assert.equal(procName('/usr/bin/git status'), 'git');
   assert.equal(procName('  node.exe'), 'node.exe');
@@ -122,7 +122,7 @@ test('procName and orphanLines: the executable\'s name, a command line on one li
   assert.equal(orphansLine(3), '3 process(es) left by a dead runner');
 });
 
-test('countOrphans and orphanCache: 0 with a runner up (not listed), 0 for a failed listing, else the count', async () => {
+test('countOrphans and orphanCache: 0 with a runner up (not listed), 0 for a failed listing, else the count', E2E, async () => {
   let listed = 0;
   const list = async () => { listed++; return procs; };
   assert.equal(await countOrphans({ root, stateDir: repo({ pid: RUNNER }), self: SELF, alive: () => true, list }), 0);
@@ -165,7 +165,7 @@ test('hx status: "N process(es) left by a dead runner" with no runner alive, not
   assert.doesNotMatch(out.join('\n'), /left by a dead runner/, 'a failed listing shows nothing');
 });
 
-test('dashboard state: the count from the server\'s cache with no runner up, 0 while one is', () => {
+test('dashboard state: the count from the server\'s cache with no runner up, 0 while one is', E2E, () => {
   const s = dashboardState(project() as any, () => ({}), Date.now(), () => 3) as any;
   assert.equal(s.orphans, 3);
   assert.equal((dashboardState(project() as any, () => ({})) as any).orphans, 0, 'no cache: 0');
