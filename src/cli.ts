@@ -26,6 +26,7 @@ import { agentFor } from './agents/index.ts';
 import { ideaFrom, sessionPaths, sessionPrompt } from './grill.ts';
 import { formatSkills, installSkill } from './skills.ts';
 import { doctor, GITATTRIBUTES_LF, render } from './doctor.ts';
+import { startAccounts } from './accounts.ts';
 import { healthPass, readHealth, renderResult } from './health.ts';
 import { crashRollback, hxRoot, installKind, readSelfUpdate, short, watchStatus } from './selfupdate.ts';
 import { addRepo, type Fleet, fleetDir, fleetFile, fleetWorkers, readFleet, readGithubHold, readHold, readRepos, registerRepo, removeRepo, sameRoot, slotsInUse, startFleetRun, writeFleet, writeRepos } from './fleet.ts';
@@ -427,6 +428,9 @@ async function runCmd(args: string[]): Promise<number> {
   const p = loadProject();
   agentFor(p.config.agentCli); // an unknown agentCli stops here, before any board read
   if (!(await startupChecks(p.root))) return 1;
+  // accounts: an invalid list or no existing account folder stops here; a missing folder is skipped with one line
+  const acc = startAccounts(p.config);
+  if ('error' in acc) { console.error(acc.error); return 1; }
   const workers = Number(flag(args, '--workers') ?? p.config.workers);
   if (!Number.isInteger(workers) || workers < 1) throw new Error('--workers must be a positive integer');
   const only = flag(args, '--issue')?.split(',').map((s) => Number(s.replace('#', '')));
@@ -439,8 +443,9 @@ async function runCmd(args: string[]): Promise<number> {
   };
   registerRepo(p.root, p.config.repo);
   const dryRun = args.includes('--dry-run');
+  if (!dryRun) setRunLog(runLogFile(p.stateDir));
+  for (const l of acc.skipped) log(l);
   if (!dryRun) { // autoStart: this repo's logon task registered or removed to match the setting, a line only when it changed
-    setRunLog(runLogFile(p.stateDir));
     await syncAutoStart({ enabled: p.config.autoStart === true, repo: p.config.repo, root: p.root, stateDir: p.stateDir, entry: process.argv[1], log: (l) => log(l) });
   }
   process.on('SIGINT', press);

@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { labelSpecs, DEFAULTS } from '../src/config.ts';
-import { doctor, checkAgent, checkConfig, checkGh, checkGit, checkLabels, checkNode, checkOrigin, checkRtdd, exitCode, installFix, nodeOk, render, type Check } from '../src/doctor.ts';
+import { doctor, checkAccounts, checkAgent, checkConfig, checkGh, checkGit, checkLabels, checkNode, checkOrigin, checkRtdd, exitCode, installFix, nodeOk, render, type Check } from '../src/doctor.ts';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const tmp = mkdtempSync(path.join(os.tmpdir(), 'hx-doc-'));
@@ -197,4 +197,34 @@ test('doctor(): returns { checks, code }; configOptional makes a missing config 
   } finally {
     for (const k of ['HX_GH_BIN', 'HX_FAKE_STATE', 'HX_FAKE_GH_LOG', 'HX_RTDD_BIN', 'HX_NODE_VERSION']) delete process.env[k];
   }
+});
+
+// accounts (#490): a required check only when the list is set; the per-account checks come later
+test('hx doctor: an invalid accounts list → required ✗ naming the rule, exit 1; a valid one ✓; unset, null or [] → no line', E2E, () => {
+  const base = { repo: 'me/app', defaultBranch: 'main', claudeBin: FAKE_CLAUDE, gateCommand: 'npm test' };
+  const dup = setup({ config: { ...base, accounts: [{ name: 'a', configDir: '~/.claude-x' }, { name: 'b', configDir: '~/.claude-x/' }] } });
+  assert.equal(dup.code, 1, dup.out);
+  assert.match(line(dup.out, 'accounts'), /^✗ accounts — account folders must be distinct: "a" and "b"/);
+  const bad = setup({ config: { ...base, accounts: [{ name: 'Acc', configDir: '~/.claude-acc1' }] } });
+  assert.equal(bad.code, 1, bad.out);
+  assert.match(line(bad.out, 'accounts'), /^✗ accounts — account name "Acc" must match/);
+  const ok = setup({ config: { ...base, accounts: [{ name: 'acc1', configDir: '~/.claude-missing' }] } });
+  assert.equal(ok.code, 0, ok.out + ok.err);
+  assert.match(line(ok.out, 'accounts'), /^✓ accounts/);
+  for (const config of [base, { ...base, accounts: [] }, { ...base, accounts: null }]) {
+    const r = setup({ config });
+    assert.equal(r.code, 0, r.out);
+    assert.doesNotMatch(r.out, /^. accounts/m);
+  }
+});
+
+test('checkAccounts: required; ✗ with the rule and a fix, ✓ with the count', E2E, () => {
+  const bad = checkAccounts([{ name: 'a', configDir: '~/x' }, { name: 'a', configDir: '~/y' }]);
+  assert.deepEqual([bad.mark, bad.required], ['✗', true]);
+  assert.match(bad.detail!, /names must be unique/);
+  assert.equal(exitCode([bad]), 1);
+  const ok = checkAccounts([{ name: 'a', configDir: '~/x' }]);
+  assert.deepEqual([ok.mark, ok.required, ok.detail], ['✓', true, '1 listed']);
+  // accounts: null is unset (audit of #504): never a TypeError
+  assert.deepEqual([checkAccounts(null).mark, checkAccounts(null).detail], ['✓', '0 listed']);
 });
