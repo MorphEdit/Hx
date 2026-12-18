@@ -341,6 +341,12 @@ test('acc1\'s login fails (401): held for the run only, the pool goes on with ac
   const st = spawnSync(process.execPath, [path.join(here, '..', 'bin', 'hx.mjs'), 'status'], { cwd: root, encoding: 'utf8', env: process.env });
   assert.equal(st.status, 0, st.stdout + st.stderr);
   assert.match(st.stdout, /^account  acc1 held until restart \(login failed\)$/m, st.stdout);
+  for (const bad of ['x', { account: 'acc1' }, [null, 7]]) { // a damaged live.json: no line, no crash
+    writeFileSync(path.join(stateDir, 'live.json'), JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString(), repo: 'me/app', workers: 1, sessions: [], accountHolds: bad }));
+    const r = spawnSync(process.execPath, [path.join(here, '..', 'bin', 'hx.mjs'), 'status'], { cwd: root, encoding: 'utf8', env: process.env });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.doesNotMatch(r.stdout, /^account /m);
+  }
   // a second runner (same hx home and account folders): acc1 is not held for it
   const p2 = setup({ accounts: ACCOUNTS }, '', { keepAccounts: true });
   rmSync(path.join(ACC1, 'fake-answer.json'));
