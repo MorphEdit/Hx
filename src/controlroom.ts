@@ -105,6 +105,7 @@ const RESULT = ['DONE ✓', 'PASS ✓', 'PRD closed ✓', 'gate green ✓'];
 /** A line's kind: a claim line is always info (its title is data), else problem / result / info by their words. */
 export function kindOf(l: LogLine, blockedLabel: string): EventKind {
   if (isClaimLine(l)) return 'info';
+  if (l.msg.startsWith('gate green ✓')) return 'result'; // `(N file(s) failed only under load: …)` is still a green (#502)
   if (PROBLEM.some((w) => l.msg.includes(w)) || l.msg.includes(`labelled ${blockedLabel}`)) return 'problem';
   if (RESULT.some((w) => l.msg.includes(w))) return 'result';
   return 'info';

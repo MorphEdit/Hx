@@ -367,6 +367,12 @@ Decisions:
 - The pool gate appends one line per run to `.hx/gate-runs.jsonl` with the test command's duration only
   (setup excluded); the release gate is not recorded. The slow-gate warning compares the median of the last 5
   with `gateMinutes`, since a gate near its timeout turns red under load.
+- **A red gate is checked alone first (#502, PRD #486).** The gate runs the suite in parallel beside busy
+  workers, and several "Default branch is red" issues came from tests that were only slow or racy under that
+  load. So before a red counts, its failed files (at most 5) run again one at a time with concurrency 1 in the
+  same checkout: all green alone → green, noted in the log and `.hx/flaky.json`; any red alone → red, the
+  alone-run output in the fix issue. More than 5 failed files is likely a real break: red with no rerun. The
+  duration in `gate-runs.jsonl` stays the main run's, so the slow-gate warning still sees the loaded suite.
 
 ## Where the suite's time goes (#234)
 

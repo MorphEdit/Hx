@@ -64,7 +64,8 @@ test('eventsFrom: the kinds', () => {
     'impl timed out after 30 min', 'review round cap (3) reached — labelled agent-blocked', 'merge conflict on PR #4', 'impl turn 2: error · 1K tokens (1K out) · 5s',
     'checkpoint failed: x — the worktree still has the work', 'gate crashed', 'STOPPED: bad config'])
     assert.equal(ev(msg, 3).kind, 'problem', msg);
-  for (const msg of ['DONE ✓ audited and merged (1 round(s), 3 turn(s), 2M tokens)', 'audit PASS ✓', 'PRD closed ✓ (3 issues)', 'gate green ✓ again', 'impl DONE ✓ (2 turn(s), 1M tokens)'])
+  for (const msg of ['DONE ✓ audited and merged (1 round(s), 3 turn(s), 2M tokens)', 'audit PASS ✓', 'PRD closed ✓ (3 issues)', 'gate green ✓ again', 'impl DONE ✓ (2 turn(s), 1M tokens)',
+    'gate green ✓ at abc1234 (1 file(s) failed only under load: test/a.test.ts)', 'gate green ✓ again at abc1234 (2 file(s) failed only under load: test/a.test.ts, test/b.test.ts)'])
     assert.equal(ev(msg, 3).kind, 'result', msg);
   for (const msg of ['audit 1/3: PR #4', 'impl turn 1: ok · 2M tokens (5K out) · 60s', 'released v0.3.0 (PRD #129)', 'hx pool up: 3 workers'])
     assert.equal(ev(msg, 3).kind, 'info', msg);
