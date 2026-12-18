@@ -3,7 +3,7 @@
 // picker. The pure part comes first; the file helpers (state read / write) are at the end.
 // Nothing here opens, reads or stores anything inside an account folder: no credential value ever passes through.
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { hxHome } from './fleet.ts';
 
@@ -64,6 +64,14 @@ export function backupsDir(): string { return path.join(hxHome(), '.hx', 'backup
 export function accountStateFile(configDir: string, platform: string = process.platform): string {
   const key = createHash('sha256').update(normPath(configDir, platform)).digest('hex').slice(0, 16);
   return path.join(accountsStateDir(), `${key}.json`);
+}
+
+/** Whether a session's transcript written under the account at `fromDir` is visible from the account at `toDir` (#495):
+ *  both accounts' `projects` resolve (fs.realpathSync, through junctions and symlinks) to one folder. A `projects`
+ *  that is missing or unreadable on either side: not visible. */
+export function transcriptVisible(fromDir: string, toDir: string, real: (p: string) => string = realpathSync): boolean {
+  try { return samePath(real(path.join(resolvePath(fromDir), 'projects')), real(path.join(resolvePath(toDir), 'projects'))); }
+  catch { return false; }
 }
 
 // --- validation (pure) ---
@@ -238,6 +246,8 @@ export interface AccountPicker {
   /** The account a new session runs on: `prefer` when it is still eligible (the budget gate's fit), else the first of
    *  order(); undefined when no account folder is left. */
   pick(prefer?: string): Account | undefined;
+  /** The usable accounts eligible now, in pick order (#495: the account a cut-off session goes on with). */
+  eligible(): Account[];
   /** When no usable account is eligible: the one that becomes eligible first and when (ms epoch) (#492). Undefined
    *  while one is eligible, or when no account is usable (folders gone, or every one skipped). */
   earliest(): { account: Account; until: number } | undefined;
@@ -269,6 +279,7 @@ export function accountPicker(accounts: Account[], pauseAt: number, log: (line: 
       const r = ranked();
       return (prefer ? r.eligible.find((a) => a.name === prefer) : undefined) ?? r.all[0];
     },
+    eligible: () => ranked().eligible,
     earliest: () => {
       const list = usable(), t = now();
       const states = new Map(list.map((a) => [a.name, state(a)]));

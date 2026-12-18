@@ -532,6 +532,26 @@ the claude sessions, their test runs and their node / git children running, spen
   count the same processes (`N process(es) left by a dead runner`) when no runner is up; a listing that fails shows
   nothing, and the dashboard lists in the background at most every 30 s, never while a poll waits.
 
+## Several Claude accounts (PRD #487)
+
+An account is a Claude config folder, picked per process with `CLAUDE_CONFIG_DIR`; the accounts share one Claude state
+(transcripts in `projects/`, skills, settings), so a session started on one can be resumed on another.
+- **Account choice.** Before each session hx takes the eligible account (not held, no window at or above
+  `usagePauseAt`) with the lowest max(5h, 7d) use, ties in config order (`accountPicker` in `src/accounts.ts`). The
+  budget gate tries the accounts in that order before it skips an action.
+- **Holds per account.** A usage limit holds the account in its machine-wide state (`~/.hx/accounts/`, shared by every
+  runner listing the same folder), never the pool; the pool waits only when every account is held. A failed login
+  holds the account in the runner's memory only, because another runner may still work with it.
+- **Resume on another account (#495).** A turn cut off by its account's limit (or login) does not hand the issue back
+  while another account is eligible: `runGoal` waits for the turn's process to exit, then resumes the same session id
+  on that account with the continue prompt. The rule "never one session under two accounts at once" holds because the
+  account changes only between turns, inside the one loop that owns the session. A resume needs the transcript, so it
+  is only made when both accounts' `projects` resolve to the same folder; otherwise the session is handed back as
+  before. A first turn that processed nothing left nothing to resume: the session starts afresh there with a new id
+  (claude may already have written a transcript under the old one). The last iteration is not moved: a move there
+  would end the loop at `max-iterations` and fail the issue instead of handing it back. A checkpoint follows the same
+  rule: the session's current account, else another eligible one that sees the transcript, else no checkpoint.
+
 ## Quality bar (PRD #254)
 
 Review checks that every criterion is met, not that the result is good. A PRD may name a real product to

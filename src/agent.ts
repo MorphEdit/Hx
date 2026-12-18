@@ -8,6 +8,7 @@ import { PROMISE_RE } from './state.ts';
 import { hideWindow, killByPath, killTree, resolveCmd } from './exec.ts';
 import { claude } from './agents/claude.ts';
 import type { AgentCli } from './agents/types.ts';
+import { transcriptVisible } from './accounts.ts';
 
 export { rateLimitOf } from './agents/claude.ts';
 
@@ -130,14 +131,27 @@ export function runTurn(o: TurnOptions): Promise<TurnResult> {
   });
 }
 
+/** An account a goal's session can run on (accounts set, PRD #487): its name, its folder and the env that selects it. */
+export interface GoalAccount { name: string; configDir: string; env: Record<string, string> }
+
 export interface GoalOptions extends Omit<TurnOptions, 'prompt' | 'sessionId' | 'resume'> {
   prompt: string;
   promise: string;
   altPromise?: string; // a second promise that also stops the loop (impl: NEEDS_HUMAN <n>); reported as promiseSeen 'alt'
   maxIterations: number;
   continuePrompt: string;
-  onTurn?: (iteration: number, sessionId: string, r: TurnResult) => void;
+  // account: the turn's account name (accounts set), after a switch (#495) the new one
+  onTurn?: (iteration: number, sessionId: string, r: TurnResult, account?: string) => void;
   resumeSession?: string; // an earlier session to go on with: every turn, the first too, resumes it (unset = a new session)
+  // --- several accounts (#495): all unset = no switch, a cut-off turn stops the loop as before ---
+  account?: GoalAccount; // the account the session starts on (its env is in `env` already)
+  /** A turn ended at its account's usage limit or with an auth failure, its process has exited: the account the session
+   *  goes on with (another eligible one), or undefined (the loop stops as without it). */
+  nextAccount?: (current: GoalAccount, t: TurnResult) => GoalAccount | undefined;
+  /** Whether the session's transcript, written under `from`, is visible from `to` (default: transcriptVisible on the folders). */
+  transcriptVisible?: (from: GoalAccount, to: GoalAccount) => boolean;
+  onAccount?: (to: GoalAccount, sessionId: string) => void; // the session now runs on `to` (sessionId: a new one when started afresh)
+  log?: (line: string) => void; // the switch's line
 }
 
 export interface GoalResult {
@@ -151,28 +165,54 @@ export interface GoalResult {
   promiseSeen?: 'main' | 'alt'; // which promise stopped the loop (stopReason 'promise'); 'alt' is not a completion: done is false
 }
 
-/** The Ralph loop: same session, re-prompted until the promise shows up. */
+/** The Ralph loop: same session, re-prompted until the promise shows up. With accounts (#495), a turn cut off by its
+ *  account's limit or login goes on with the same session on another account (one account at a time: the switch
+ *  happens only after the turn's process has exited). */
 export async function runGoal(o: GoalOptions): Promise<GoalResult> {
-  const sessionId = o.resumeSession ?? randomUUID();
+  let sessionId = o.resumeSession ?? randomUUID();
   const promiseRe = PROMISE_RE(o.promise);
   const altRe = o.altPromise ? PROMISE_RE(o.altPromise) : null;
   const total = emptyUsage();
   let costUsd = 0;
   let last: TurnResult | undefined;
   let errors = 0;
+  let account = o.account;
+  let first = true; // the next turn sends the first prompt
+  let resume = !!o.resumeSession; // the next turn resumes sessionId
+  const visible = o.transcriptVisible ?? ((a: GoalAccount, b: GoalAccount) => transcriptVisible(a.configDir, b.configDir));
   for (let i = 1; i <= o.maxIterations; i++) {
     if (o.signal?.aborted) return { done: false, sessionId, iterations: i - 1, usage: total, costUsd, last, stopReason: 'aborted' };
-    last = await runTurn({ ...o, prompt: i === 1 ? o.prompt : o.continuePrompt, sessionId, resume: i > 1 || !!o.resumeSession });
+    const turnAccount = account, firstTurn = first, resumed = resume;
+    last = await runTurn({ ...o, prompt: first ? o.prompt : o.continuePrompt, sessionId, resume,
+      ...(account && account !== o.account ? { env: { ...o.env, ...account.env } } : {}) });
+    first = false; resume = true;
     for (const k of Object.keys(total) as (keyof Usage)[]) total[k] += last.usage[k];
     costUsd += last.costUsd;
-    o.onTurn?.(i, sessionId, last);
+    o.onTurn?.(i, sessionId, last, turnAccount?.name);
     if (o.signal?.aborted) return { done: false, sessionId, iterations: i, usage: total, costUsd, last, stopReason: 'aborted' };
+    // cut off by its account: go on on another one while a turn is left (the last iteration stops as before: handed back)
+    const cut = last.limited ? 'hit its usage limit' : last.fatal && last.authFailed ? 'login failed' : '';
+    const next = cut && account && o.nextAccount && i < o.maxIterations ? o.nextAccount(account, last) : undefined;
+    if (next && account) {
+      // a first turn of a new session that processed nothing left nothing to resume: start afresh, with a new id
+      const fresh = firstTurn && !resumed && last.numTurns === 0;
+      if (fresh || visible(account, next)) {
+        if (fresh) sessionId = randomUUID();
+        first = firstTurn && last.numTurns === 0; // the first prompt was never processed: send it again
+        resume = !fresh;
+        o.log?.(`${account.name} ${cut} — ${fresh ? 'starting' : 'resuming'} the session on ${next.name}`);
+        account = next;
+        o.onAccount?.(next, sessionId);
+        continue;
+      }
+      o.log?.(`${account.name} ${cut} — not resuming the session on ${next.name}: its transcript is not visible from ${next.name} (the two accounts' projects folders differ)`);
+    }
     if (last.limited) return { done: false, sessionId, iterations: i, usage: total, costUsd, last, stopReason: 'limited' };
     if (last.fatal) return { done: false, sessionId, iterations: i, usage: total, costUsd, last, stopReason: 'fatal' };
     if (promiseRe.test(last.text)) return { done: true, sessionId, iterations: i, usage: total, costUsd, last, stopReason: 'promise', promiseSeen: 'main' };
     if (altRe?.test(last.text)) return { done: false, sessionId, iterations: i, usage: total, costUsd, last, stopReason: 'promise', promiseSeen: 'alt' };
     // A first turn that never started (bad flag, auth) cannot be resumed; two failed turns in a row is not transient.
-    if (!last.ok && (i === 1 && last.numTurns === 0 || ++errors >= 2))
+    if (!last.ok && (firstTurn && last.numTurns === 0 || ++errors >= 2))
       return { done: false, sessionId, iterations: i, usage: total, costUsd, last, stopReason: 'error' };
     if (last.ok) errors = 0;
   }

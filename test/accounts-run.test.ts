@@ -6,7 +6,7 @@ import { E2E, pooled } from './isolate.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -21,7 +21,7 @@ delete process.env.CLAUDE_CONFIG_DIR; // the shell's own: only the test that is 
 
 const { runPool } = await import('../src/pool.ts');
 const { DEFAULTS, saveConfig } = await import('../src/config.ts');
-const { accountStateFile, accountsStateDir, readAccountState, recordReading } = await import('../src/accounts.ts');
+const { accountStateFile, accountsStateDir, readAccountState, recordReading, writeAccountHold } = await import('../src/accounts.ts');
 const { registerAgent } = await import('../src/agents/index.ts');
 const { claude } = await import('../src/agents/claude.ts');
 const { readLive } = await import('../src/runstate.ts');
@@ -260,7 +260,7 @@ async function runWatched(p: ReturnType<typeof setup>, onLine: (l: string) => vo
   } finally { running = false; await sampler; clearTimeout(guard); console.log = orig; }
 }
 
-test('acc1 answers rejected: acc1\'s state holds until that resetsAt, the next claim runs on acc2, the pool is not held', E2E, async () => {
+test('acc1 answers rejected: acc1\'s state holds until that resetsAt, the work goes on on acc2 (#495: the session starts there), the pool is not held', E2E, async () => {
   const p = setup({ accounts: ACCOUNTS });
   const reset = Math.floor(Date.now() / 1000) + 3600;
   answer(ACC1, { answer: 'rejected', resetsAt: reset });
@@ -272,7 +272,9 @@ test('acc1 answers rejected: acc1\'s state holds until that resetsAt, the next c
   assert.equal(sp[0].account, A1, JSON.stringify(sp));
   assert.ok(sp.length > 1 && sp.slice(1).every((x) => x.account === A2), JSON.stringify(sp));
   assert.equal(lines.filter((l) => l.includes(`account acc1: usage limit reached — no new sessions on it until ${new Date(reset * 1000).toLocaleTimeString()}`)).length, 1, out);
-  assert.ok(lines.some((l) => /\[#1\] impl session: account acc2$/.test(l)), out);
+  // its first turn processed nothing: the session starts afresh on acc2 (#495) instead of being handed back
+  assert.ok(lines.some((l) => /\[#1\] acc1 hit its usage limit — starting the session on acc2$/.test(l)), out);
+  assert.ok(!lines.some((l) => /paused by usage limit/.test(l)), out);
   assert.deepEqual(seen.pausedUntil, [], 'live.pausedUntil is never set');
   assert.ok(!lines.some((l) => /no new claims until/.test(l)), out);
   assert.equal(issue1().state, 'CLOSED');
@@ -436,4 +438,151 @@ test('fleet: a runner without accounts obeys hold.json and writes its own usage 
     assert.ok(!existsSync(accountsStateDir()));
     assert.equal(readHold(fleet, 0)?.repo, 'me/app');
   } finally { delete process.env.HX_FLEET_DIR; delete process.env.FAKE_CLAUDE_RATE; delete process.env.FAKE_CLAUDE_RESET_S; }
+});
+
+// --- resume on another account (#495) ---
+
+const STORE = path.join(HOME, '.claude');
+/** acc1's and acc2's projects become junctions (symlinks on POSIX) to the store's: a transcript is visible from both. */
+function shareProjects() {
+  mkdirSync(path.join(STORE, 'projects'), { recursive: true });
+  for (const d of [ACC1, ACC2]) symlinkSync(path.join(STORE, 'projects'), path.join(d, 'projects'), 'junction');
+}
+/** No two turns of one session ran at once (so never under two accounts at once): each starts after the one before ends. */
+function noOverlap(sp: ReturnType<typeof spawns>) {
+  const by = new Map<string, typeof sp>();
+  for (const x of sp) by.set(x.sid, [...(by.get(x.sid) ?? []), x]);
+  for (const [sid, xs] of by) for (let i = 1; i < xs.length; i++)
+    assert.ok(xs[i].start >= xs[i - 1].end, `session ${sid} ran twice at once: ${JSON.stringify(xs)}`);
+}
+const fakeFile = (f: string) => readFileSync(path.join(process.env.HX_FAKE_DIR!, f), 'utf8');
+const implUsage = () => usage().filter((r) => r.role === 'impl').map((r) => [r.sessionId, r.iteration, r.account]);
+
+test('#495: a turn limited mid-session on acc1 goes on on acc2 with --resume and the same session id, the continue prompt; not handed back; never two at once', E2E, async () => {
+  const p = setup({ accounts: ACCOUNTS, sizeCheck: false });
+  shareProjects();
+  answer(ACC1, { answer: 'rejected', mid: true });
+  const { rc, lines, out } = await runWatched(p);
+  assert.equal(rc, 0, out);
+  assert.equal(issue1().state, 'CLOSED');
+  assert.equal(lines.filter((l) => /\[#1\] acc1 hit its usage limit — resuming the session on acc2$/.test(l)).length, 1, out);
+  assert.ok(!lines.some((l) => /paused by usage limit|released/.test(l)), out);
+  assert.equal(lines.filter((l) => /impl session: account/.test(l)).length, 1, 'one session: never claimed again');
+  const sp = spawns(), sid = sp[0].sid;
+  assert.ok(sp.length >= 2 && sp.every((x) => x.sid === sid), JSON.stringify(sp));
+  assert.deepEqual(sp.map((x) => x.account), [A1, ...sp.slice(1).map(() => A2)], JSON.stringify(sp));
+  noOverlap(sp);
+  // the fake refuses a turn 2 without --resume (resume flag mismatch); turn 2 ran on acc2 with the continue prompt
+  assert.equal(lower(JSON.parse(fakeFile(`${sid}.env-2.json`)).configDir), lower(ACC2));
+  assert.match(fakeFile(`${sid}.prompt-2.txt`), /Continue your task on/);
+  assert.deepEqual(implUsage().slice(0, 2), [[sid, 1, 'acc1'], [sid, 2, 'acc2']]);
+  assert.equal(readAccountState(ACC1).hold?.reason, 'usage limit reached');
+});
+
+test('#495: the first turn of a new session limited (or 401) with nothing processed: the session starts on acc2 with the first prompt and a new id (--session-id); not handed back', E2E, async () => {
+  for (const [a, why] of [[{ answer: 'limited' }, 'hit its usage limit'], [{ answer: '401' }, 'login failed']] as const) {
+    const p = setup({ accounts: ACCOUNTS, sizeCheck: false }); // no shared projects: starting afresh needs no transcript
+    answer(ACC1, a);
+    const { rc, lines, out } = await runWatched(p);
+    assert.equal(rc, 0, out);
+    assert.equal(issue1().state, 'CLOSED', out);
+    assert.equal(lines.filter((l) => l.endsWith(`[#1] acc1 ${why} — starting the session on acc2`)).length, 1, out);
+    assert.ok(!lines.some((l) => /paused by usage limit|stopped by a setup error|released/.test(l)), out);
+    assert.equal(lines.filter((l) => /impl session: account/.test(l)).length, 1, 'one session: never claimed again');
+    const sp = spawns();
+    assert.equal(sp[0].account, A1);
+    const sid2 = sp[1].sid;
+    assert.notEqual(sid2, sp[0].sid, 'a new session id');
+    assert.ok(sp.slice(1).every((x) => x.sid === sid2 && x.account === A2), JSON.stringify(sp));
+    // turn 1 of the new id (the fake refuses --resume on it), on acc2, with the first prompt
+    assert.equal(lower(JSON.parse(fakeFile(`${sid2}.env-1.json`)).configDir), lower(ACC2));
+    assert.match(fakeFile(`${sid2}.prompt-1.txt`), /Issue: #1/);
+    assert.deepEqual(implUsage().slice(0, 2), [[sp[0].sid, 1, 'acc1'], [sid2, 2, 'acc2']], 'the iteration count goes on; the new id from then on');
+    noOverlap(sp);
+  }
+});
+
+test('#495: acc2\'s projects not shared with acc1\'s: a session limited mid-way is handed back as before, the log says the transcript is not visible from acc2', E2E, async () => {
+  const p = setup({ accounts: ACCOUNTS, sizeCheck: false });
+  answer(ACC1, { answer: 'rejected', mid: true });
+  const { rc, lines, out } = await runWatched(p);
+  assert.equal(rc, 0, out);
+  assert.ok(lines.some((l) => /\[#1\] acc1 hit its usage limit — not resuming the session on acc2: its transcript is not visible from acc2/.test(l)), out);
+  assert.ok(lines.some((l) => /\[#1\] paused by usage limit — released/.test(l)), out);
+  assert.ok(!lines.some((l) => /— resuming the session on/.test(l)), out);
+  const sp = spawns();
+  assert.ok(sp.slice(1).every((x) => x.sid !== sp[0].sid && x.account === A2), 'the next claim is a new session on acc2');
+  noOverlap(sp);
+});
+
+test('#495: a 401 mid-session on acc1 resumes the session on acc2; acc1 is held for the run', E2E, async () => {
+  const p = setup({ accounts: ACCOUNTS, sizeCheck: false });
+  shareProjects();
+  answer(ACC1, { answer: '401', mid: true });
+  const { rc, lines, out } = await runWatched(p);
+  assert.equal(rc, 0, out);
+  assert.equal(issue1().state, 'CLOSED');
+  assert.equal(lines.filter((l) => /\[#1\] acc1 login failed — resuming the session on acc2$/.test(l)).length, 1, out);
+  assert.equal(lines.filter((l) => /account acc1: login failed — held until the runner restarts/.test(l)).length, 1, out);
+  assert.ok(!lines.some((l) => /STOPPED|released/.test(l)), out);
+  const sp = spawns();
+  assert.ok(sp.length >= 2 && sp.every((x) => x.sid === sp[0].sid), JSON.stringify(sp));
+  assert.deepEqual(sp.map((x) => x.account), [A1, ...sp.slice(1).map(() => A2)]);
+  noOverlap(sp);
+});
+
+/** A run whose impl session holds (body HOLD) until stopped: `whileHeld` runs once the session is mid-turn, then the run
+ *  is stopped (a checkpoint follows). Returns the run's lines. */
+async function stopWhileHeld(p: ReturnType<typeof setup>, whileHeld: () => void) {
+  process.env.FAKE_CLAUDE_HOLD = path.join(tmp, `release-${run}`);
+  const stop = new AbortController();
+  try {
+    const done = capture(() => pooled((signal) => runPool(p as any, { workers: 1, watch: false, dryRun: false, signal }), stop.signal));
+    await until(() => existsSync(path.join(process.env.HX_FAKE_DIR!, 'held-1')));
+    whileHeld();
+    stop.abort();
+    return (await done).lines;
+  } finally { delete process.env.FAKE_CLAUDE_HOLD; }
+}
+const checkpoints = () => envs().filter((x) => x.checkpoint);
+
+test('#495: live.json shows the session\'s current account after the move, and its checkpoint runs on it', E2E, async () => {
+  const p = setup({ accounts: ACCOUNTS }, 'HOLD');
+  shareProjects();
+  answer(ACC1, { answer: 'rejected', mid: true });
+  let shown: string | undefined;
+  const lines = await stopWhileHeld(p, () => { shown = readLive(stateDir)!.sessions.find((x) => x.number === 1)?.account; });
+  assert.equal(shown, 'acc2', 'the session entry names the account it runs on now');
+  assert.ok(lines.some((l) => /acc1 hit its usage limit — resuming the session on acc2$/.test(l)), lines.join('\n'));
+  const cp = checkpoints();
+  assert.equal(cp.length, 1, JSON.stringify(envs()));
+  assert.equal(lower(cp[0].configDir), lower(ACC2));
+  assert.equal(usage().find((r) => r.role === 'checkpoint')?.account, 'acc2');
+  noOverlap(spawns());
+});
+
+test('#495: a checkpoint of a session whose account is held runs on another eligible account; none eligible: skipped and logged', E2E, async () => {
+  const p = setup({ accounts: ACCOUNTS }, 'HOLD');
+  shareProjects();
+  const hold = { until: Date.now() + 3600_000, reason: 'usage limit reached' };
+  let lines = await stopWhileHeld(p, () => writeAccountHold(ACCOUNTS[0], hold));
+  assert.ok(lines.some((l) => /\[#1\] impl session: account acc1$/.test(l)), lines.join('\n'));
+  assert.ok(lines.some((l) => /\[#1\] checkpoint: account acc1 is held — on acc2$/.test(l)), lines.join('\n'));
+  let cp = checkpoints();
+  assert.equal(cp.length, 1, JSON.stringify(envs()));
+  assert.equal(lower(cp[0].configDir), lower(ACC2));
+  assert.equal(usage().find((r) => r.role === 'checkpoint')?.account, 'acc2');
+  noOverlap(spawns());
+
+  const p2 = setup({ accounts: ACCOUNTS }, 'HOLD');
+  shareProjects();
+  lines = await stopWhileHeld(p2, () => { writeAccountHold(ACCOUNTS[0], hold); writeAccountHold(ACCOUNTS[1], hold); });
+  assert.ok(lines.some((l) => l.endsWith('[#1] checkpoint skipped: account acc1 is held and no other account is eligible — the worktree keeps the work')), lines.join('\n'));
+  assert.deepEqual(checkpoints(), [], 'no checkpoint turn');
+  assert.ok(lines.some((l) => /\[#1\] stopped — released .*worktree kept/.test(l)), lines.join('\n'));
+
+  const p3 = setup({ accounts: ACCOUNTS }, 'HOLD'); // held, another eligible, but it cannot see the transcript
+  lines = await stopWhileHeld(p3, () => writeAccountHold(ACCOUNTS[0], hold));
+  assert.ok(lines.some((l) => /\[#1\] checkpoint skipped: account acc1 is held and the session's transcript is not visible from acc2/.test(l)), lines.join('\n'));
+  assert.deepEqual(checkpoints(), []);
 });
