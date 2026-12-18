@@ -158,3 +158,15 @@ test('health passes and self-review sessions: fixed / filed counts, both self-re
   assert.deepEqual(parseOutcomes([]).health, { passes: 0, fixed: 0, filed: 0 });
   assert.deepEqual(parseOutcomes([]).selfReview, { sessions: 0, findings: 0 });
 });
+
+test('gate: a green again with the "failed only under load" parenthesis (#502) still pairs with the RED', () => {
+  const o = parseOutcomes([
+    '2026-10-31T12:00:00.000Z gate RED ✗ — `npm test` fails on main at abc1234; claiming only its fix',
+    '2026-10-31T12:20:00.000Z gate green ✓ again at def5678 (1 file(s) failed only under load: test/a.test.ts)',
+    '2026-10-31T12:30:00.000Z gate green ✓ at 1234567 (2 file(s) failed only under load: test/a.test.ts, test/b.test.ts)',
+  ]);
+  assert.equal(o.gate.red, 1);
+  assert.equal(o.gate.recovered, 1);
+  assert.deepEqual(o.gate.redMs, [20 * 60_000]);
+  assert.equal(o.gate.openRed, false);
+});

@@ -1268,6 +1268,14 @@ node --test names as failed (spec or TAP output) are run again one at a time, al
 exit 4 with that file's alone-run output after the main tail. No failed file named, or more than 5: exit 4 with no
 rerun. Ctrl+C during the rerun stops it (exit 130).
 
+The gate does the same before a red counts, in its own checkout with its `HX_TEST_CONCURRENCY` set to 1 and the same
+`gateMinutes` per file. Every file green alone: the gate is green and logs `gate green ✓ at <sha7> (N file(s) failed
+only under load: <files>)` (`gate green ✓ again at …` after a red), files no issue, blocks no claim, and records the
+run as passed in `gate-runs.jsonl` and `tested-trees.jsonl`; each such file is appended to `.hx/flaky.json` as
+`{ file, sha, at }`. A file red alone: red as before, and the `hx-gate-fix` issue holds each red file's alone-run
+output (the files green alone are recorded too). No failed file named, or more than 5: red with no rerun. Ctrl+C during
+the rerun discards the result, as during the main run.
+
 **A held merge.** When an audited PR's merge fails its tests after the rebase, Hx first takes the gate's
 result for the default branch as it is now (testing it again when it has moved since the last run). If
 the gate is red and every failing test it can name in the PR's run also fails on the default branch, the

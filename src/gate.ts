@@ -5,6 +5,7 @@
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { run, runShell } from './exec.ts';
+import { failedFiles, planRerun, rerunAlone } from './rerun.ts';
 import { median } from './timing.ts';
 import { setupWorktree, type SetupOptions, type SetupResult } from './setup.ts';
 import { addWorktree, removeWorktree } from './worktree.ts';
@@ -20,6 +21,8 @@ export interface GateResult {
   setupFailed?: boolean; // the worktree setup failed (`command` is then config.worktreeSetup): the test command never ran
   durationMs?: number; // wall-clock time of the test command only (not the worktree add, setup or cleanup); absent when it never finished
   reused?: true; // no run: the tree already passed within 2 h (.hx/tested-trees.jsonl, #352); durationMs is 0
+  underLoad?: string[]; // failed files that passed when run again alone (#502): they failed only under load
+  alone?: { file: string; output: string }[]; // failed files that failed alone too, each with its alone-run's output (tail)
   at: string;
 }
 
@@ -124,7 +127,9 @@ const tailOf = (s: string, n: number) => s.trim().split('\n').slice(-n).join('\n
  * `setupFailed`. The gate never writes a setup record. An aborted result can return before the killed tree is
  * gone: await its `killed` before exiting. With `at`, the checkout first moves to that commit of origin/<base>'s
  * history (a watched self-update re-runs a red gate at the old sha, #316). `env` is added to the command's env
- * (HX_TEST_CONCURRENCY, #350).
+ * (HX_TEST_CONCURRENCY, #350). A red run's failed files (at most MAX_RERUN) run again alone in the same checkout
+ * (src/rerun.ts, #502): all green alone → `ok` with `underLoad`; any red alone → red with each one's `alone` output.
+ * A failed run whose files cannot be found, or more than MAX_RERUN of them, stays red with no rerun.
  */
 export async function runGate(checkout: string, root: string, base: string, command: string, timeoutMs = 45 * 60_000,
   signal?: AbortSignal, setup?: GateSetup, at?: string, env?: Record<string, string>): Promise<GateResult> {
@@ -152,8 +157,20 @@ export async function runGate(checkout: string, root: string, base: string, comm
     aborted = !!res.aborted;
     if (res.aborted) return { sha, ok: false, command, output: res.output.trim().split('\n').slice(-60).join('\n'), aborted: true, killed: res.killed, at: new Date().toISOString() };
     const note = res.timedOut ? `\ngate: timed out after ${+(timeoutMs / 60_000).toFixed(2)} min — process tree killed` : '';
-    return { sha, ok: res.code === 0 && !res.timedOut, command, output: (res.output.trim() + note).trim().split('\n').slice(-60).join('\n'),
-      ...(res.timedOut ? { timedOut: true } : {}), durationMs, at: new Date().toISOString() };
+    const output = (res.output.trim() + note).trim().split('\n').slice(-60).join('\n');
+    let ok = res.code === 0 && !res.timedOut;
+    let underLoad: string[] | undefined, alone: GateResult['alone'];
+    // a red run (#502): each failed file again alone, at most MAX_RERUN of them; all green alone → failed only under load
+    const plan = ok ? null : planRerun(failedFiles(res.output, wt.dir));
+    if (plan) {
+      const rr = await rerunAlone(plan, command, { cwd: wt.dir, env, timeoutMs, signal });
+      if (rr.aborted) { aborted = true; return { sha, ok: false, command, output, aborted: true, at: new Date().toISOString() }; }
+      if (rr.green.length) underLoad = rr.green;
+      if (rr.red.length) alone = rr.red.map((x) => ({ file: x.file, output: tailOf(x.output, 60) }));
+      else ok = true;
+    }
+    return { sha, ok, command, output, ...(res.timedOut && !ok ? { timedOut: true } : {}), durationMs,
+      ...(underLoad ? { underLoad } : {}), ...(alone ? { alone } : {}), at: new Date().toISOString() };
   } finally {
     // after Ctrl+C Windows may hold the killed tree's files for seconds: do not wait (the next gate's fresh add clears it)
     const removed = removeWorktree(checkout, wt.dir);
@@ -185,6 +202,17 @@ ${r.output.slice(-6000)}
 None
 `;
 
+/** A fence longer than any backtick run in `s`, so the output cannot close it. */
+const fence = (s: string) => '`'.repeat(Math.max(3, ...[...s.matchAll(/`+/g)].map((m) => m[0].length + 1)));
+
+/** The red files' alone-runs (#502), one block each; empty when no file failed alone. */
+function aloneSection(r: GateResult): string {
+  if (!r.alone?.length) return '';
+  const passed = r.underLoad?.length ? `Passed alone (failed only under load): ${r.underLoad.map((f) => `\`${f}\``).join(', ')}.\n` : '';
+  return `\nEach failed file was run again alone (one at a time, \`HX_TEST_CONCURRENCY=1\`); these failed alone too.\n${passed}`
+    + r.alone.map((a) => { const out = a.output.slice(-3000), f = fence(out); return `\n\`${a.file}\` alone (tail):\n\n${f}\n${out}\n${f}\n`; }).join('');
+}
+
 const testBody = (base: string, r: GateResult) => `hx tests \`${base}\` after every merge. At ${r.sha} \`${r.command}\` fails, so hx claims no other work until \`${base}\` is green again.
 
 Make \`${r.command}\` pass on \`${base}\` again: find the cause (\`git log\` shows what merged last), fix it, and
@@ -195,7 +223,7 @@ Output (tail):
 \`\`\`
 ${r.output.slice(-6000)}
 \`\`\`
-
+${aloneSection(r)}
 ## Blocked by
 None
 `;

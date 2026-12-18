@@ -34,6 +34,7 @@ import { HELD_STATUS, heldComment, mergeFailure, readHeld, setHeld } from './hel
 import { decideTarget, initialTarget, loadReading, mayClaim, startSampler, type LoadReading, type LoadSnapshot } from './load.ts';
 import { appendLoadLine, loadLineOf, pruneLoadLines } from './loadlog.ts';
 import { concurrencyEnv, outsideTestEnv, testConcurrencyError, testConcurrencyValue } from './concurrency.ts';
+import { recordUnderLoad } from './flaky.ts';
 import { appendTestedTree, readTestedTrees, reusableTree, reuseTestedTreesError, TESTED_TREES_FILE, testedTreesEnv } from './tested.ts';
 import { addBlockers, narrowedBody, narrowedComment, parseSizeReply, SIZE_FITS, SIZE_NARROWED, SIZE_SPLIT, withTrailers, type SizeChild } from './size.ts';
 import { formatIssue, INLINE_CAP, inlineBlock, inlineToken, issueStep, type IssueData } from './issuetext.ts';
@@ -672,6 +673,9 @@ A human needs to look: fix the cause, then remove the \`${c.labels.blocked}\` la
             if (slow) { log(slow); gateSlowWarned = true; }
           } catch (e: any) { log(`gate: recording the run failed: ${e.message}`); }
           await recordTree(r);
+          if (r.underLoad?.length) {
+            try { recordUnderLoad(p.stateDir, r.underLoad, r.sha, r.at); } catch (e: any) { log(`gate: recording the files that failed only under load failed: ${e.message}`); }
+          }
         }
         const wasRed = gateRed();
         gs.last = r;
@@ -682,7 +686,8 @@ A human needs to look: fix the cause, then remove the \`${c.labels.blocked}\` la
           log(`gate RED ✗ — \`${cmd}\` ${r.timedOut ? 'timed out' : 'fails'} on ${c.defaultBranch} at ${r.sha.slice(0, 7)}; claiming only its fix`);
           await fileGateIssue(r).catch((e) => log(`gate: filing the fix issue failed: ${e.message}`));
         } else {
-          log(wasRed ? `gate green ✓ again at ${r.sha.slice(0, 7)}` : `gate green ✓ at ${r.sha.slice(0, 7)}${r.reused ? ' (tree already tested)' : ''}`);
+          const load = r.underLoad?.length ? ` (${r.underLoad.length} file(s) failed only under load: ${r.underLoad.join(', ')})` : '';
+          log(wasRed ? `gate green ✓ again at ${r.sha.slice(0, 7)}${load}` : `gate green ✓ at ${r.sha.slice(0, 7)}${r.reused ? ' (tree already tested)' : ''}${load}`);
           gs.fixIssue = undefined;
         }
         writeGate(p.stateDir, gs);
