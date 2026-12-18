@@ -16,7 +16,7 @@ import { clearLive, otherRunner, pidAlive, readLive, readPause, writeLive, type 
 import { fmt, readUsage, recordUsage, totalTokens } from './usage.ts';
 import { testMatcher, turnTiming, type TurnTiming } from './timing.ts';
 import { actionBudget, budgetFilter, budgetFilterAccounts, budgetOf, newSkipLines, readBudget, readBudgetWindows, readingOf, readReadings, recordReading, type Budget } from './budget.ts';
-import { accountDir, accountPicker, recordReading as recordAccountReading, runAccounts, startAccounts, type Account } from './accounts.ts';
+import { accountDir, accountPicker, recordReading as recordAccountReading, runAccounts, startAccounts, writeAccountHold, type Account } from './accounts.ts';
 import { healthPass, renderResult } from './health.ts';
 import { appendGateRun, fmtDuration, gateIssueBody, gateIssueTitle, readGate, readGateRuns, remoteSha, remoteTree, runGate, slowGateWarning, treeOf, writeGate, type GateResult } from './gate.ts';
 import { listProcesses, run as runCmd, type Proc } from './exec.ts';
@@ -434,8 +434,12 @@ async function pool(p: Project, o: PoolOptions): Promise<number> {
 
   // the accounts sessions run on (#491): none without accounts or on an agent CLI that has none (one line)
   const accounts = runAccounts(startAcc.accounts, agent, process.env, (l) => log(l));
-  const picker = accountPicker(accounts, c.usagePauseAt, (l) => log(l));
+  // an account whose login failed (API 401/403) is out of this run (#492): held in memory only, never in its state file
+  const loginFailed = new Map<string, string>(); // account name → ISO time its login failed
+  const picker = accountPicker(accounts, c.usagePauseAt, (l) => log(l), { skip: (a) => loginFailed.has(a.name) });
+  const sessionAccounts = new Map<string, string>(); // live session key → the account its current session runs on
   let noAccountLogged = false; // every account folder is gone: logged once until one is back
+  let allHeldLogged = false; // every account is held: logged once per wait
 
   // Ctrl+C (o.signal) and `hx pause --now` both stop running sessions with a checkpoint
   const stop = new AbortController();
@@ -805,7 +809,9 @@ A human needs to look: fix the cause, then remove the \`${c.labels.blocked}\` la
       reviewing = true;
       try { r = await selfReview(p, ctx, { range, head, subjects }); }
       finally { reviewing = false; if (fleetDir && slot !== null) releaseSlot(fleetDir, slot); live.sessions = live.sessions.filter((x) => x.key !== SELFREVIEW_KEY); save(); }
-      if (r?.stopReason === 'limited') holdUntil(r.last?.limited?.resetsAt ? r.last.limited.resetsAt * 1000 : Date.now() + 30 * 60_000, 'usage limit reached');
+      if (r?.stopReason === 'limited') onLimited(SELFREVIEW_KEY, r);
+      // with accounts, a login that failed holds that account; the run stops only when no account is left
+      if (r?.stopReason === 'fatal' && accounts.length && r.last?.authFailed && !onLoginFailed(SELFREVIEW_KEY, r)) fatal = r.last?.error ?? 'login failed';
       // a session that did not finish records nothing: the range is reviewed next time
       if (!r?.done) { log(`self-review: did not finish (${r?.stopReason ?? 'aborted'}) — the range is reviewed next time`); return false; }
       const filed: number[] = [];
@@ -883,8 +889,52 @@ A human needs to look: fix the cause, then remove the \`${c.labels.blocked}\` la
   const holdUntil = (until: number, why: string, shared = false) => {
     if (until <= (live.pausedUntil ?? 0)) return;
     live.pausedUntil = until; live.pauseReason = why; save();
-    if (fleetDir && !shared) writeHold(fleetDir, { until, reason: why, repo: c.repo });
+    // with accounts, hold.json is not this runner's (it is the login of the fleet's runners without accounts, #492)
+    if (fleetDir && !shared && !accounts.length) writeHold(fleetDir, { until, reason: why, repo: c.repo });
     log(`${why} — no new claims until ${new Date(until).toLocaleTimeString()}`);
+  };
+  // per-account holds (#492): with accounts, a usage limit holds the session's account, never the pool
+  const accountNamed = (name?: string) => (name ? accounts.find((a) => a.name === name) : undefined);
+  /** Hold the account in its machine-wide state (other runners sharing its folder honour it); logged when it is new. */
+  const holdAccount = (a: Account, until: number, why: string) => {
+    let wrote = false;
+    try { wrote = writeAccountHold(a, { until, reason: why }); }
+    catch (e) { log(`could not hold account ${a.name}: ${(e as Error).message}`); return; }
+    if (wrote) log(`account ${a.name}: ${why} — no new sessions on it until ${new Date(until).toLocaleTimeString()}`);
+  };
+  /** A limit's end (ms): its resetsAt (unix seconds) when it is a positive number, else 30 minutes from now. */
+  const resetMs = (resetsAt: unknown) => { const n = Number(resetsAt); return resetsAt != null && Number.isFinite(n) && n > 0 ? n * 1000 : Date.now() + 30 * 60_000; };
+  const limitedUntil = (r: GoalResult) => r.last?.limited?.resetsAt ? r.last.limited.resetsAt * 1000 : Date.now() + 30 * 60_000;
+  /** A session stopped at its usage limit: its account is held (accounts set), else the pool as before accounts. */
+  const onLimited = (key: string, r: GoalResult) => {
+    if (!accounts.length) return holdUntil(limitedUntil(r), 'usage limit reached');
+    const a = accountNamed(sessionAccounts.get(key));
+    if (a) holdAccount(a, resetMs(r.last?.limited?.resetsAt), 'usage limit reached');
+  };
+  /** A session whose account's login failed (accounts set, API 401/403): that account leaves this run, held in memory
+   *  until the runner exits (not in its state file: other runners still use it). True while another account is left;
+   *  false: a fatal stop, as without accounts. */
+  const onLoginFailed = (key: string, r: GoalResult): boolean => {
+    const a = accounts.length && r.last?.authFailed ? accountNamed(sessionAccounts.get(key)) : undefined;
+    if (!a) return false;
+    if (!loginFailed.has(a.name)) {
+      loginFailed.set(a.name, new Date().toISOString());
+      live.accountHolds = [...loginFailed].map(([account, since]) => ({ account, reason: 'login failed', until: 'restart' as const, since })); save();
+      log(`account ${a.name}: login failed — held until the runner restarts (${(r.last?.error ?? '').split(/\r?\n/)[0].slice(0, 160)})`);
+    }
+    const left = accounts.filter((x) => !loginFailed.has(x.name));
+    if (!left.length) log(`accounts: every account's login failed (${accounts.map((x) => x.name).join(', ')})`);
+    return left.length > 0;
+  };
+  /** Accounts set and none of them eligible (each held or at usagePauseAt): the pool waits until the first becomes
+   *  eligible again, logged once per wait (#492). True while it waits. */
+  const accountsHeld = (): boolean => {
+    if (!accounts.length) return false;
+    const e = picker.earliest();
+    if (!e) { allHeldLogged = false; return false; }
+    if (e.until > (live.pausedUntil ?? 0)) { live.pausedUntil = e.until; live.pauseReason = `all accounts at their limit (${e.account.name})`; save(); }
+    if (!allHeldLogged) { allHeldLogged = true; log(`all accounts at their limit — no new claims until ${new Date(e.until).toLocaleTimeString()} (${e.account.name})`); }
+    return true;
   };
   // live.budget: the usage windows as hx status shows them, refreshed on a new reading and on each loop pass
   const showBudget = () => {
@@ -892,7 +942,7 @@ A human needs to look: fix the cause, then remove the \`${c.labels.blocked}\` la
     save();
   };
   const sharedHold = () => {
-    const h = fleetDir ? readHold(fleetDir) : null;
+    const h = fleetDir && !accounts.length ? readHold(fleetDir) : null; // with accounts: the account state files instead
     if (h) holdUntil(h.until, `shared hold from ${h.repo}: ${h.reason}`, true);
   };
   const ctx: WorkContext = {
@@ -905,7 +955,7 @@ A human needs to look: fix the cause, then remove the \`${c.labels.blocked}\` la
     started: (s) => { live.sessions.push(s); save(); },
     ...(accounts.length ? {
       pickAccount: (prefer?: string) => picker.pick(prefer),
-      account: (key: string, name: string) => { const s = live.sessions.find((x) => x.key === key); if (s) { s.account = name; save(); } },
+      account: (key: string, name: string) => { sessionAccounts.set(key, name); const s = live.sessions.find((x) => x.key === key); if (s) { s.account = name; save(); } },
     } : {}),
     testEnv: () => testEnv(sessionsNow() + (gateRunning ? 1 : 0)), // the session is in flight already
     merged: (testCommand) => {
@@ -924,9 +974,11 @@ A human needs to look: fix the cause, then remove the \`${c.labels.blocked}\` la
     rateLimit: (rl, account) => {
       live.rateLimit = { ...rl, at: new Date().toISOString(), ...(account ? { account: account.name } : {}) }; save();
       const high = rl.utilization !== undefined ? rl.utilization >= c.usagePauseAt : rl.status === 'allowed_warning';
-      if (high && rl.status !== 'rejected')
-        holdUntil(rl.resetsAt ? rl.resetsAt * 1000 : Date.now() + 30 * 60_000,
-          `usage ${rl.utilization !== undefined ? Math.round(rl.utilization * 100) + '%' : 'warning'} on the ${rl.type ?? 'current'} window`);
+      const until = rl.resetsAt ? rl.resetsAt * 1000 : Date.now() + 30 * 60_000;
+      const why = `usage ${rl.utilization !== undefined ? Math.round(rl.utilization * 100) + '%' : 'warning'} on the ${rl.type ?? 'current'} window`;
+      // with accounts: the session's account is held (its running sessions go on), never the pool (#492)
+      if (accounts.length) { if (account && rl.status === 'rejected') holdAccount(account, resetMs(rl.resetsAt), 'usage limit reached'); else if (account && high) holdAccount(account, resetMs(rl.resetsAt), why); }
+      else if (high && rl.status !== 'rejected') holdUntil(until, why);
       // a usage-window reading for the budget gate; failing to record it never stops the run
       const reading = readingOf(rl, new Date(), account?.name);
       if (reading) try { if (recordReading(p.stateDir, reading)) showBudget(); } catch (e) { log(`could not record a usage reading: ${(e as Error).message}`); }
@@ -980,6 +1032,7 @@ A human needs to look: fix the cause, then remove the \`${c.labels.blocked}\` la
       checkPause(); // the 1 s watcher may not have seen a pause written as a session ended: it must win over the next claim
       sharedHold(); // another fleet runner's usage hold
       sharedGithubHold(); // another fleet runner's GitHub budget-low state
+      accountsHeld(); // every account held: the pool waits for the first to reset
       showBudget();
       await readGithub();
       const held = Date.now() < (live.pausedUntil ?? 0) || githubLowNow();
@@ -1020,7 +1073,7 @@ A human needs to look: fix the cause, then remove the \`${c.labels.blocked}\` la
       }
 
       for (const a of actions) {
-        if (!isEngine(a)) sharedHold();
+        if (!isEngine(a)) { sharedHold(); accountsHeld(); }
         sharedGithubHold();
         if (stop.signal.aborted || fatal || live.draining || Date.now() < (live.pausedUntil ?? 0) || githubLowNow()) break; // fatal may land during readPlan
         if (a.kind === 'close-prd' || a.kind === 'label-ready') { await engineStep(p, a).then(() => { if (a.kind === 'close-prd') void releaseCheck(); }).catch((e) => log(`${a.kind} failed: ${e.message}`, target(a))); continue; }
@@ -1045,9 +1098,9 @@ A human needs to look: fix the cause, then remove the \`${c.labels.blocked}\` la
         const key = keyOf(a);
         const task = work(p, a, ctx, fitOn.get(a)).then((r) => {
           if (r?.stopReason === 'limited') {
-            holdUntil(r.last?.limited?.resetsAt ? r.last.limited.resetsAt * 1000 : Date.now() + 30 * 60_000, 'usage limit reached');
+            onLimited(key, r);
           } else if (r?.stopReason === 'fatal') {
-            fatal = r.last?.error ?? 'unknown setup error';
+            if (!onLoginFailed(key, r)) fatal = r.last?.error ?? 'unknown setup error';
           } else if (r && !r.done && r.stopReason !== 'aborted' && r.promiseSeen !== 'alt') failures++; // a question is no failure
           crashes.delete(key);
           watchReport({ session: sessionOutcome(r) });

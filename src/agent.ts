@@ -29,6 +29,7 @@ export interface TurnResult {
   error?: string;
   limited?: { resetsAt?: number }; // usage limit hit — the pool should stop claiming
   fatal?: boolean; // the setup is wrong (unknown model, auth): every session would fail the same way
+  authFailed?: boolean; // the fatal one is an auth failure (API 401/403): with accounts, only the session's account is held (#492)
   timedOut?: boolean;
   stalled?: boolean; // killed after stallMs without a line on stdout
   actualModel?: string; // the model that did the turn's work, as the CLI reported it (unset = not reported)

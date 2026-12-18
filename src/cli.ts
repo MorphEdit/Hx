@@ -674,6 +674,7 @@ export async function status(p = loadProject(), o: { github?: boolean; procs?: (
     if (models) console.log(`models   ${models}`);
     if (live.pausedUntil && live.pausedUntil > Date.now())
       console.log(`         no new claims until ${new Date(live.pausedUntil).toLocaleTimeString()} (${live.pauseReason})`);
+    for (const h of live.accountHolds ?? []) console.log(`account  ${h.account} held until ${h.until} (${h.reason})`);
     if (live.rateLimit) {
       const rl = live.rateLimit;
       console.log(`usage    ${rl.type ?? 'window'}: ${rl.utilization !== undefined ? Math.round(rl.utilization * 100) + '% used, ' : ''}${rl.status}${rl.resetsAt ? `, resets ${new Date(rl.resetsAt * 1000).toLocaleString()}` : ''}`);

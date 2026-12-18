@@ -32,6 +32,8 @@ export interface LiveState {
   sessions: LiveSession[];
   pausedUntil?: number; // ms epoch: no claims before this (usage limit)
   pauseReason?: string;
+  // accounts this runner holds in memory only (#492): a failed login, until the runner restarts; absent without one
+  accountHolds?: { account: string; reason: string; until: 'restart'; since: string }[];
   draining?: boolean;
   rateLimit?: RateLimit & { at: string; account?: string }; // account: whose reading it is (accounts set)
   skills?: Record<string, string[]>; // role → names of the skills its prompt gets
