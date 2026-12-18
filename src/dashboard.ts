@@ -8,6 +8,7 @@ import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { type AccountRow, machineAccountRows, readAccountRows } from './accounts.ts';
 import { budgetLine } from './budget.ts';
 import { eventsFrom, issueStates, timelineFrom } from './controlroom.ts';
 import { loadProject, type Project, STATE_DIR } from './config.ts';
@@ -173,7 +174,9 @@ export function dashboardState(p: Project, board: () => BoardSeen, now = Date.no
     workers: running ? live.workers : p.config.workers, now });
   const timeline = timelineFrom(recs, running ? live.sessions : [], gates, logLines, now);
   const today = localDay(new Date(now).toISOString());
-  return { repo: p.config.repo, waiting, runner, deadRunner, orphans: orphanCount, sessions, gate, health, supervised, autoStart, usage,
+  // each account (#496): usage, hold, sessions; the key is absent without accounts
+  const accounts = readAccountRows(p.config, running ? live : null, now);
+  return { repo: p.config.repo, ...(accounts.length ? { accounts } : {}), waiting, runner, deadRunner, orphans: orphanCount, sessions, gate, health, supervised, autoStart, usage,
     time: testTime(recs, gates, now), machine, log: tailLines(logFile, LOG_LINES), outcomes,
     timeline, events: eventsFrom(logLines, today, p.config.labels.blocked),
     issues: issueStates({ plan: b.plan, sessions, lines: logLines, timeline, auditRounds: p.config.auditRounds, today, repo: p.config.repo }) };
@@ -278,7 +281,8 @@ function fleetOrEmpty(): { fleet: Fleet; workers: number } {
 }
 
 /** One repo's /api/fleet entry (missing on any error). Its usage days are added to byDay only once the entry is built. */
-function fleetEntry(k: number, e: ListedRepo, board: (p: Project) => BoardCache, byDay: Map<string, number>, today: string): object {
+function fleetEntry(k: number, e: ListedRepo, board: (p: Project) => BoardCache, byDay: Map<string, number>, today: string,
+  accountsSeen: AccountRow[][] = []): object {
   const missing = { k, root: e.root, repo: e.repo, missing: true };
   try {
     const p = projectAt(e.root);
@@ -300,12 +304,15 @@ function fleetEntry(k: number, e: ListedRepo, board: (p: Project) => BoardCache,
     const seen = cache.seen();
     cache.fetch().catch(() => {}); // never awaited: a later request shows it
     for (const [d, t] of days) byDay.set(d, (byDay.get(d) ?? 0) + t);
+    const accounts = readAccountRows(p.config, running ? live : null); // the repo's accounts (#496), absent without
+    if (accounts.length) accountsSeen.push(accounts);
     return {
       k, root: e.root, repo: p.config.repo, missing: false, running,
       pid: running ? live.pid : null, workers: running ? live.workers : null,
       sessions: running ? live.sessions.map((s) => ({ issue: s.number, role: s.kind, since: s.since })) : [],
       paused: readPause(dir), gate: g ? { ok: g.ok, sha: g.sha, at: g.at } : null,
       rateLimit: running ? live.rateLimit ?? null : null,
+      ...(accounts.length ? { accounts } : {}),
       tokens: { today: todayTokens, total },
       board: seen.plan ? boardCounts(seen.plan) : null,
       ...(seen.error !== undefined ? { boardError: seen.error } : {}),
@@ -338,11 +345,13 @@ export async function serveFleetDashboard(opts: { port?: number; open?: boolean 
       const f = refresh();
       const byDay = new Map<string, number>();
       const today = localDay(new Date().toISOString());
-      const repos = list.map((e, k) => fleetEntry(k, e, board(k), byDay, today));
+      const accountsSeen: AccountRow[][] = [];
+      const repos = list.map((e, k) => fleetEntry(k, e, board(k), byDay, today, accountsSeen));
       const dir = fleetDir();
+      const accounts = machineAccountRows(accountsSeen); // the machine's accounts, one per folder (#496)
       return json(res, 200, {
         at: new Date().toISOString(),
-        fleet: { slotsInUse: slotsInUse(dir), fleetWorkers: f.workers, hold: readHold(dir),
+        fleet: { slotsInUse: slotsInUse(dir), fleetWorkers: f.workers, hold: readHold(dir), ...(accounts.length ? { accounts } : {}),
           tokensByDay: [...byDay].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([key, tokens]) => ({ key, tokens })) },
         repos,
       });

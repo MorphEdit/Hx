@@ -142,6 +142,8 @@ hx status               # first `waiting on you: N question(s)` (each open needs
                         # never claimed); after the board,
                         # each `split #` line of run.log from the last 24 h, oldest first:
                         # `split    split #4 → #5, #6 (2h10m ago)`
+                        # with `accounts` set, one `accounts` row per account (see Several Claude accounts)
+hx accounts             # each Claude account: 5 h / 7 d usage and resets, held or not, its sessions
 hx run --dry-run        # the board and what would run next, without changing anything
 hx run                  # work the board until nothing is left, then exit
 hx run --watch          # keep running and pick up new or unblocked work
@@ -620,6 +622,34 @@ The self-review session moves the same way. Without `accounts`, nothing of this 
   account.
 - Usage readings: a reading a session reports goes to its account's state in `~/.hx/accounts/` and to
   `.hx/usage-readings.jsonl` with its `account`.
+
+**Each account in `hx status`, `hx accounts` and the dashboard.** With `accounts` set, `hx status` prints an
+`accounts` block, one row per account in config order, runner or not:
+
+```
+accounts acc1  5h 42% resets 14:05 · 7d 10% resets Dec 21 09:00 · held until 15:00 (usage limit reached) · 1 session (#12 impl)
+         acc2  5h – · 7d – · held until restart (login failed) · no session
+         acc3  5h 8% resets 13:30 · 7d – · not held · no session
+```
+
+- `5h` and `7d`: the percent of that usage window used and when it resets (the clock time within the next 24 h,
+  else the date too), from the account's state in `~/.hx/accounts/`. A window with no reading yet, or whose reset
+  has passed, shows `–`.
+- `held until <time> (<why>)`: the account's hold (`usage limit reached`, `usage 95% on the five_hour window`);
+  `held until restart (login failed)`: the running runner's in-memory hold after a failed login; else `not held`.
+- The sessions: the running runner's sessions on that account (none while no runner is up).
+
+`hx accounts` prints the same rows without the `accounts` label (`acc1  5h 42% resets 14:05 · …`). Without
+`accounts` it says so; with an invalid list it names the broken rule and exits 1; any other argument
+(`-h` / `--help` print `usage: hx accounts`; a lone `--` is ignored) prints the usage and exits 2.
+
+The dashboard's Now panel shows an ACCOUNTS table (account, 5h, 7d, held, sessions) and its `/api/state` gains
+`accounts`: one object per account (`name`, `configDir`, `fiveHour` and `sevenDay` as `{ pct, resetsAt }`, both
+`null` for `–`, `held` as `{ until, reason }` with `until` in ms or `"restart"`, else `null`, and `sessions` as
+`{ number, kind }`). `hx dashboard --fleet` gives each repo's `accounts` in `/api/fleet` and lists the machine's
+accounts once per account folder (`fleet.accounts`; two repos naming one folder differently show one row, with the
+sessions of both). Without `accounts` the key is absent and the JSON is as before. Nothing is read from an account
+folder: the rows come from `~/.hx/accounts/` and `.hx/live.json` only.
 
 `hx run` logs one line when your shell already has `CLAUDE_CONFIG_DIR` set (each session gets its account's folder
 instead), and one line when `agentCli` is not `claude` (accounts are then ignored).

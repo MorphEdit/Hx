@@ -287,3 +287,94 @@ export function accountPicker(accounts: Account[], pauseAt: number, log: (line: 
     },
   };
 }
+
+// --- each account as a row (#496): hx status, hx accounts and the dashboards ---
+
+/** One usage window of a row: the percent used (whole number) and when it resets (ms epoch); both null (shown `–`)
+ *  when the window has no reading or its reset has passed. */
+export interface AccountWindowRow { pct: number | null; resetsAt: number | null }
+/** One account as hx status, hx accounts and the dashboards show it. `held`: until a time (ms epoch) from the account's
+ *  state, or `restart` for the runner's in-memory `login failed` hold; null when not held. `sessions`: the live
+ *  runner's sessions on it. */
+export interface AccountRow {
+  name: string; configDir: string;
+  fiveHour: AccountWindowRow; sevenDay: AccountWindowRow;
+  held: { until: number | 'restart'; reason: string } | null;
+  sessions: { number: number; kind: string }[];
+}
+/** What a row needs of the runner's live.json: only a running runner's (its sessions, its in-memory holds). */
+export interface LiveAccounts { sessions?: unknown; accountHolds?: unknown }
+
+const validDate = (ms: number) => Number.isFinite(new Date(ms).getTime());
+/** A window's row: null (`–`) without a reading, with its reset passed, or with a value no reading has (a negative
+ *  use, a reset beyond the dates JavaScript can show). */
+const windowRow = (r: WindowReading | undefined, now: number): AccountWindowRow =>
+  live(r, now) && r.utilization >= 0 && validDate(r.resetsAt * 1000)
+    ? { pct: Math.round(r.utilization * 100), resetsAt: r.resetsAt * 1000 } : { pct: null, resetsAt: null };
+
+/** One row per configured account (config order), from the account states, the running runner's live.json (null when
+ *  no runner is up) and now. A damaged live.json entry is ignored. Pure. */
+export function accountRows(accounts: Account[], state: (a: Account) => AccountState | undefined, liveState: LiveAccounts | null,
+  now: number): AccountRow[] {
+  const sessions = Array.isArray(liveState?.sessions) ? liveState.sessions as any[] : [];
+  const holds = Array.isArray(liveState?.accountHolds) ? liveState.accountHolds as any[] : [];
+  return accounts.map((a) => {
+    const s = state(a);
+    const mem = holds.find((h) => h && typeof h === 'object' && h.account === a.name);
+    const h = holdInForce(s, now);
+    const held = mem ? { until: 'restart' as const, reason: typeof mem.reason === 'string' && mem.reason ? mem.reason : 'login failed' }
+      : h ? { until: h.until, reason: h.reason } : null;
+    return {
+      name: a.name, configDir: accountDir(a),
+      fiveHour: windowRow(s?.windows?.five_hour, now), sevenDay: windowRow(s?.windows?.seven_day, now), held,
+      sessions: sessions.filter((x) => x && typeof x === 'object' && x.account === a.name && Number.isFinite(x.number))
+        .map((x) => ({ number: x.number, kind: typeof x.kind === 'string' ? x.kind : '' })),
+    };
+  });
+}
+
+/** The rows of the configured accounts, their states read from ~/.hx/accounts/; [] without accounts (or an invalid list). */
+export function readAccountRows(c: { accounts?: Account[] }, liveState: LiveAccounts | null, now = Date.now()): AccountRow[] {
+  if (accountsRule(c.accounts)) return [];
+  return accountRows(configuredAccounts(c), (a) => readAccountState(a.configDir), liveState, now);
+}
+
+/** A reset time: the clock time (HH:MM) within the next 24 h, else the date and clock time. */
+export function resetText(ms: number, now: number): string {
+  const d = new Date(ms);
+  if (!validDate(ms)) return '–';
+  const hm = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  return ms - now < 86_400_000 ? hm : `${d.toLocaleDateString([], { month: 'short', day: 'numeric' })} ${hm}`;
+}
+
+const windowText = (label: string, w: AccountWindowRow, now: number) =>
+  w.pct === null || w.resetsAt === null ? `${label} –` : `${label} ${w.pct}% resets ${resetText(w.resetsAt, now)}`;
+
+/** A row's text after its name: `5h 42% resets 14:05 · 7d – · held until 14:05 (usage limit reached) · 1 session (#12 impl)`. */
+export function accountRowText(r: AccountRow, now: number): string {
+  const held = r.held ? `held until ${r.held.until === 'restart' ? 'restart' : resetText(r.held.until, now)} (${r.held.reason})` : 'not held';
+  const ss = r.sessions.length ? `${r.sessions.length} session${r.sessions.length === 1 ? '' : 's'} (${r.sessions.map((s) => `#${s.number}${s.kind ? ` ${s.kind}` : ''}`).join(', ')})` : 'no session';
+  return [windowText('5h', r.fiveHour, now), windowText('7d', r.sevenDay, now), held, ss].join(' · ');
+}
+
+/** The lines of hx status's accounts block (and hx accounts): `accounts <name>  <row text>`, the names padded to one
+ *  width, later rows indented under the first. [] without rows. */
+export function accountLines(rows: AccountRow[], now: number, head = 'accounts '): string[] {
+  const w = Math.max(0, ...rows.map((r) => r.name.length));
+  return rows.map((r, i) => `${i ? ' '.repeat(head.length) : head}${r.name.padEnd(w)}  ${accountRowText(r, now)}`);
+}
+
+/** The machine's accounts over several repos' rows (the fleet page): one row per account folder (case-insensitive on
+ *  Windows), the first repo's name for it, the sessions of every repo, held when any repo shows it held (`restart`
+ *  wins, else the latest until). */
+export function machineAccountRows(perRepo: AccountRow[][], platform: string = process.platform): AccountRow[] {
+  const out = new Map<string, AccountRow>();
+  for (const rows of perRepo) for (const r of rows) {
+    const key = normPath(r.configDir, platform), seen = out.get(key);
+    if (!seen) { out.set(key, { ...r, sessions: [...r.sessions] }); continue; }
+    seen.sessions.push(...r.sessions);
+    const later = (x: AccountRow['held'], y: AccountRow['held']) => !x ? y : !y ? x : x.until === 'restart' ? x : y.until === 'restart' ? y : x.until >= y.until ? x : y;
+    seen.held = later(seen.held, r.held);
+  }
+  return [...out.values()];
+}
