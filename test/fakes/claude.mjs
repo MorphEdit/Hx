@@ -178,9 +178,9 @@ process.stdin.on('data', (d) => (prompt += d)).on('end', () => {
   st.turns++;
   writeFileSync(counter, JSON.stringify(st));
   writeFileSync(path.join(process.env.HX_FAKE_DIR, `${sid}.prompt-${st.turns}.txt`), prompt);
-  // the session's HX_TRUSTED, HX_TEST_CONCURRENCY, HX_TESTED_TREES, PATH, --model and --effort, for the tests of what every session gets
+  // the session's HX_TRUSTED, HX_TEST_CONCURRENCY, HX_TESTED_TREES, HX_FLAKY_FILE, PATH, --model and --effort, for the tests of what every session gets
   writeFileSync(path.join(process.env.HX_FAKE_DIR, `${sid}.env-${st.turns}.json`), JSON.stringify({ role: st.role, checkpoint: /HX CHECKPOINT/.test(prompt), trusted: process.env.HX_TRUSTED ?? null,
-    testConcurrency: process.env.HX_TEST_CONCURRENCY ?? null, testedTrees: process.env.HX_TESTED_TREES ?? null, path: process.env.PATH ?? null, configDir,
+    testConcurrency: process.env.HX_TEST_CONCURRENCY ?? null, testedTrees: process.env.HX_TESTED_TREES ?? null, flakyFile: process.env.HX_FLAKY_FILE ?? null, path: process.env.PATH ?? null, configDir,
     model: a.includes('--model') ? a[a.indexOf('--model') + 1] : null, effort: a.includes('--effort') ? a[a.indexOf('--effort') + 1] : null }));
   if (a.includes('--resume') !== st.turns > 1) { process.stderr.write('resume flag mismatch'); process.exit(4); }
   if (process.env.FAKE_CLAUDE_WRITE && configDir && st.role === 'implement' && st.turns === 1 && !/HX CHECKPOINT/.test(prompt)) {

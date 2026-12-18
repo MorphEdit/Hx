@@ -3,7 +3,7 @@ import { E2E, alive } from './isolate.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -330,9 +330,9 @@ function loadEnv(n: number) {
   mkdirSync(path.join(env.wt, 't'));
   for (let i = 1; i <= n; i++) writeFileSync(path.join(env.wt, 't', `f${i}.test.mjs`), '// test\n');
   const log = path.join(env.tmp, 'calls.log'), trees = path.join(env.tmp, 'trees.jsonl');
-  const run = (mode: string) => spawnSync(process.execPath, [SHIP, '--repo', 'me/app', '--base', 'main', '--issue', '7', '--title', 'feat: thing',
+  const run = (mode: string, extra: Record<string, string> = {}) => spawnSync(process.execPath, [SHIP, '--repo', 'me/app', '--base', 'main', '--issue', '7', '--title', 'feat: thing',
     '--test', `node "${LOADTEST}" "${log}" ${mode} ${n}`], { cwd: env.wt, encoding: 'utf8', timeout: 300_000,
-    env: { ...process.env, HX_FAKE_STATE: env.board, HX_GH_BIN: FAKE_GH, HX_TESTED_TREES: trees, HX_TEST_CONCURRENCY: '4' } });
+    env: { ...process.env, HX_FAKE_STATE: env.board, HX_GH_BIN: FAKE_GH, HX_TESTED_TREES: trees, HX_TEST_CONCURRENCY: '4', ...extra } });
   const calls = () => readFileSync(log, 'utf8').trim().split('\n');
   const records = () => readFileSync(trees, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
   return { env, run, calls, records };
@@ -347,6 +347,34 @@ test('ship: files that fail only beside the others pass alone (HX_TEST_CONCURREN
   assert.deepEqual(calls(), ['full', 'alone t/f1.test.mjs 1', 'alone t/f2.test.mjs 1'], 'one full run, then each file alone, one at a time');
   assert.deepEqual(records().map((x) => x.ok), [true]);
   assert.equal(board(env).prs[0].state, 'MERGED');
+});
+
+test('ship: with HX_FLAKY_FILE set, the files that failed only under load are appended to it with the tested sha (#503)', E2E, () => {
+  const { env, run } = loadEnv(2);
+  const flaky = path.join(env.tmp, 'flaky.json');
+  const prior = { underLoad: [{ file: 't/old.test.mjs', sha: 'abc', at: '2026-12-01T00:00:00.000Z' }], filed: [{ file: 't/old.test.mjs', issue: 9, at: '2026-12-01T00:00:00.000Z' }] };
+  writeFileSync(flaky, JSON.stringify(prior));
+  const t0 = Date.now();
+  const r = run('load', { HX_FLAKY_FILE: flaky });
+  assert.equal(r.status, 0, r.stderr);
+  const j = JSON.parse(readFileSync(flaky, 'utf8'));
+  assert.deepEqual(j.filed, prior.filed, 'the filed records are kept');
+  assert.deepEqual(j.underLoad.map((e: any) => e.file), ['t/old.test.mjs', 't/f1.test.mjs', 't/f2.test.mjs']);
+  const head = git(env.wt, 'rev-parse', 'HEAD');
+  for (const e of j.underLoad.slice(1)) {
+    assert.equal(e.sha, head, 'the sha tested');
+    assert.ok(Date.parse(e.at) >= t0 - 1000, e.at);
+  }
+});
+
+test('ship: without HX_FLAKY_FILE nothing is recorded; a red-alone file is never recorded (#503)', E2E, () => {
+  const a = loadEnv(1);
+  assert.equal(a.run('load').status, 0);
+  assert.ok(!existsSync(path.join(a.env.tmp, 'flaky.json')) && !existsSync(path.join(a.env.wt, '.hx')));
+  const b = loadEnv(1);
+  const flaky = path.join(b.env.tmp, 'flaky.json');
+  assert.equal(b.run('real', { HX_FLAKY_FILE: flaky }).status, 4);
+  assert.ok(!existsSync(flaky));
 });
 
 test('ship: a file that fails alone too exits 4 with the alone-run output after the main tail, nothing pushed', E2E, () => {

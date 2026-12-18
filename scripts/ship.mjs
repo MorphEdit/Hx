@@ -27,7 +27,8 @@
 // gets ` -- "<file>"`) and HX_TEST_CONCURRENCY=1. Every file green alone: `ship: tests: N file(s) failed only under
 // load: <files>`, the tree is recorded as passed and ship goes on as if the tests passed. A file red alone: exit 4 with
 // its alone-run's output after the main tail. No failed file found, or more than 5: exit 4 with no rerun. Ctrl+C
-// during the rerun kills the running file's tree and stops ship (exit 130).
+// during the rerun kills the running file's tree and stops ship (exit 130). With HX_FLAKY_FILE set (hx sets it to
+// .hx/flaky.json), each file green alone is appended there as `{ file, sha, at }` (#503); the gate counts them too.
 //
 // Exit codes, each with a one-line reason on stderr:
 //   0 shipped · 2 bad arguments · 3 rebase conflict (rebase aborted; resolve by hand, then re-run)
@@ -46,12 +47,14 @@ import path from 'node:path';
 import { ghCaller } from './ghwait.mjs';
 import { appendTestedTree, passedTree } from '../src/tested.ts';
 import { failedFiles, planRerun, rerunAlone } from '../src/rerun.ts';
+import { appendUnderLoad } from '../src/flaky.ts';
 
 const args = process.argv.slice(2);
 const opt = (n) => { const i = args.indexOf(`--${n}`); return i < 0 ? undefined : args[i + 1]; };
 const noMerge = args.includes('--no-merge');
 const resume = args.includes('--resume');
 const treesFile = process.env.HX_TESTED_TREES || ''; // .hx/tested-trees.jsonl; unset: no records, no skip
+const flakyFile = process.env.HX_FLAKY_FILE || ''; // .hx/flaky.json; unset: the under-load files are not recorded
 const gitDir = spawnSync('git', ['rev-parse', '--absolute-git-dir'], { encoding: 'utf8' }).stdout.trim();
 const stateFile = path.join(gitDir || '.', 'hx-ship.json');
 const gh = ghCaller('ship');
@@ -210,6 +213,8 @@ for (let pass = 0; ; pass++) {
         process.exit(4);
       }
       say(`tests: ${rr.green.length} file(s) failed only under load: ${rr.green.join(', ')}`);
+      if (flakyFile) try { appendUnderLoad(flakyFile, rr.green, ok('git', ['rev-parse', 'HEAD'], 'git rev-parse'), new Date().toISOString()); }
+      catch (e) { say(`could not record the files that failed only under load in ${flakyFile}: ${e.message}`); }
       passed = true;
     }
     record(passed);

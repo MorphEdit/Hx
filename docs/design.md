@@ -373,6 +373,14 @@ Decisions:
   same checkout: all green alone → green, noted in the log and `.hx/flaky.json`; any red alone → red, the
   alone-run output in the fix issue. More than 5 failed files is likely a real break: red with no rerun. The
   duration in `gate-runs.jsonl` stays the main run's, so the slow-gate warning still sees the loaded suite.
+  `ship.mjs` does the same before exit 4 (#500).
+- **A test that keeps failing under load gets one issue (#503).** Each file green alone is appended to
+  `.hx/flaky.json` as `{ file, sha, at }`, by the gate and by `ship.mjs` (which hx points there with
+  `HX_FLAKY_FILE`, like `HX_TESTED_TREES`). After its record, the gate files `test <file> fails under load` for a
+  file with 3 or more such entries within 7 days, and records the issue number in the file's `filed` list, so a
+  fourth failure files no second issue. It is an ordinary `ready-for-agent` issue, not a red-main one: not the
+  gate's fix issue, no `hx-gate-fix` label, the gate stays green and claims go on. The slow test gets fixed
+  later instead of turning `main` red now.
 
 ## Where the suite's time goes (#234)
 

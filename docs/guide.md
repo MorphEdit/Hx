@@ -1276,6 +1276,14 @@ run as passed in `gate-runs.jsonl` and `tested-trees.jsonl`; each such file is a
 output (the files green alone are recorded too). No failed file named, or more than 5: red with no rerun. Ctrl+C during
 the rerun discards the result, as during the main run.
 
+**A test that keeps failing under load.** hx sets `HX_FLAKY_FILE` to `.hx/flaky.json` for every session and its own
+`ship.mjs --resume`; ship then appends its files that failed only under load there too (unset: ship records nothing).
+After recording, the gate files one issue, `test <file> fails under load`, for a file with 3 or more such entries
+within the last 7 days: its body lists each date and sha and says the file passes alone but fails in the parallel
+suite under load. The issue number is recorded in the file's `filed` list, so later failures of that file file no
+second issue. It is an ordinary `ready-for-agent` issue, not a red-main one: the gate stays green, it is not the
+gate's fix issue and it blocks no claim. The run log says `gate: filed #N — <file> failed only under load 3 times in 7 days`.
+
 **A held merge.** When an audited PR's merge fails its tests after the rebase, Hx first takes the gate's
 result for the default branch as it is now (testing it again when it has moved since the last run). If
 the gate is red and every failing test it can name in the PR's run also fails on the default branch, the
