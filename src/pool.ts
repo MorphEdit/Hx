@@ -16,7 +16,8 @@ import { clearLive, otherRunner, pidAlive, readLive, readPause, writeLive, type 
 import { fmt, readUsage, recordUsage, totalTokens } from './usage.ts';
 import { testMatcher, turnTiming, type TurnTiming } from './timing.ts';
 import { actionBudget, budgetFilter, budgetFilterAccounts, budgetOf, newSkipLines, readBudget, readBudgetWindows, readingOf, readReadings, recordReading, type Budget } from './budget.ts';
-import { accountDir, accountPicker, recordReading as recordAccountReading, runAccounts, startAccounts, transcriptVisible, writeAccountHold, type Account } from './accounts.ts';
+import { accountDir, accountPicker, recordReading as recordAccountReading, runAccounts, sharedStoreDir, startAccounts, transcriptVisible, writeAccountHold, type Account } from './accounts.ts';
+import { sharedSyncer, type ShareOps } from './accounts-share.ts';
 import { healthPass, renderResult } from './health.ts';
 import { appendGateRun, fmtDuration, gateIssueBody, gateIssueTitle, readGate, readGateRuns, remoteSha, remoteTree, runGate, slowGateWarning, treeOf, writeGate, type GateResult } from './gate.ts';
 import { listProcesses, run as runCmd, type Proc } from './exec.ts';
@@ -91,6 +92,8 @@ export interface PoolOptions {
   // test-only: the job object setup (#493) instead of setupJobObject, called with the log; HX_JOB_OBJECT=0 (the tests)
   // turns the real one off
   jobSetup?: (log: (line: string) => void) => Promise<unknown>;
+  // test-only: the file operations of the run-time sync of the shared accounts (#498), an error on one item
+  shareOps?: ShareOps;
 }
 
 /** Where `hx run` keeps its log: `<stateDir>/run.log` (one old file, `run.log.1`). */
@@ -446,6 +449,10 @@ async function pool(p: Project, o: PoolOptions): Promise<number> {
   const sessionAccounts = new Map<string, string>(); // live session key → the account its current session runs on
   let noAccountLogged = false; // every account folder is gone: logged once until one is back
   let allHeldLogged = false; // every account is held: logged once per wait
+  // the shared accounts' synced files and new skill / plugin folders (#498): now, then before each session (in
+  // pickAccount); only accounts `hx accounts share` recorded; it never throws, an error is logged once per item
+  const syncShared = accounts.length ? sharedSyncer({ accounts, store: sharedStoreDir(c), log: (l) => log(l), ops: o.shareOps }) : () => {};
+  syncShared();
 
   // Ctrl+C (o.signal) and `hx pause --now` both stop running sessions with a checkpoint
   const stop = new AbortController();
@@ -965,7 +972,7 @@ A human needs to look: fix the cause, then remove the \`${c.labels.blocked}\` la
     workersTarget: () => (auto ? targetState.target : o.workers),
     started: (s) => { live.sessions.push(s); save(); },
     ...(accounts.length ? {
-      pickAccount: (prefer?: string) => picker.pick(prefer),
+      pickAccount: (prefer?: string) => { syncShared(); return picker.pick(prefer); },
       account: (key: string, name: string) => { sessionAccounts.set(key, name); const s = live.sessions.find((x) => x.key === key); if (s) { s.account = name; save(); } },
       switchAccount: (current: string, t: TurnResult) => {
         const a = accountNamed(current);

@@ -6,7 +6,7 @@ import { E2E, pooled } from './isolate.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -585,4 +585,96 @@ test('#495: a checkpoint of a session whose account is held runs on another elig
   lines = await stopWhileHeld(p3, () => writeAccountHold(ACCOUNTS[0], hold));
   assert.ok(lines.some((l) => /\[#1\] checkpoint skipped: account acc1 is held and the session's transcript is not visible from acc2/.test(l)), lines.join('\n'));
   assert.deepEqual(checkpoints(), []);
+});
+
+// --- #498: the run-time sync of the shared accounts ---
+
+/** Both accounts recorded as shared with STORE, settings.json `{"v":0}` in sync everywhere (its hash recorded); run
+ *  with issues #1 and #2 on the board. Undone (the record, the store, issue/2) by the returned cleanup. */
+async function sharedSetup(extra: Record<string, unknown> = {}) {
+  const { writeShared } = await import('../src/accounts-share.ts');
+  const { createHash } = await import('node:crypto');
+  const p = setup({ accounts: ACCOUNTS, ...extra });
+  writeFileSync(stateFile, JSON.stringify({ comments: [], issues: [1, 2].map((number) => ({ number, title: `task ${number}`, body: '', state: 'OPEN', labels: [L.ready] })) }));
+  rmSync(STORE, { recursive: true, force: true });
+  const v0 = '{"v":0}', T = new Date('2026-12-01T00:00:00Z');
+  for (const d of [STORE, ACC1, ACC2]) { mkdirSync(d, { recursive: true }); writeFileSync(path.join(d, 'settings.json'), v0); utimesSync(path.join(d, 'settings.json'), T, T); }
+  writeShared({ accounts: [{ configDir: ACC1, name: 'acc1', store: STORE, sharedAt: T.toISOString() }, { configDir: ACC2, name: 'acc2', store: STORE, sharedAt: T.toISOString() }],
+    synced: { [path.resolve(STORE).replace(/[\\/]+$/, '')[process.platform === 'win32' ? 'toLowerCase' : 'toString']()]: { 'settings.json': createHash('sha256').update(v0).digest('hex') } } });
+  const cleanup = () => {
+    rmSync(path.join(HOME, '.hx', 'accounts-shared.json'), { force: true });
+    rmSync(STORE, { recursive: true, force: true });
+    for (const l of git(root, 'worktree', 'list', '--porcelain').split(/\r?\n/))
+      if (l.startsWith('worktree ') && path.resolve(l.slice(9)).toLowerCase() !== path.resolve(root).toLowerCase()) git(root, 'worktree', 'remove', '--force', l.slice(9));
+    try { git(root, 'branch', '-D', 'issue/2'); } catch {}
+    try { git(root, 'push', '-q', 'origin', '--delete', 'issue/2'); } catch {}
+  };
+  return { p, cleanup };
+}
+const json = (f: string) => readFileSync(f, 'utf8');
+
+test('#498: at hx run start and before each session, a newer settings.json in one account reaches the store and the other; an empty one never does; a new skill is linked everywhere', E2E, async () => {
+  const { p, cleanup } = await sharedSetup();
+  try {
+    const later = new Date('2026-12-02T00:00:00Z');
+    writeFileSync(path.join(ACC1, 'settings.json'), '{"v":1}'); utimesSync(path.join(ACC1, 'settings.json'), later, later);
+    writeFileSync(path.join(ACC2, 'settings.local.json'), '{"ok":true}');   // only in acc2: copied to the others
+    mkdirSync(path.join(ACC2, 'skills', 'new-skill'), { recursive: true });  // a new skill, a real folder in acc2
+    writeFileSync(path.join(ACC2, 'skills', 'new-skill', 'SKILL.md'), 'new');
+    process.env.FAKE_CLAUDE_WRITE = 'settings.json={"v":2}'; // each impl session rewrites its account's settings.json
+    const { rc, lines } = await runOnce(p);
+    assert.equal(rc, 0, lines.join('\n'));
+    const i = (re: RegExp, from = 0) => lines.findIndex((l, k) => k >= from && re.test(l));
+    const start = i(/accounts sync: settings\.json — acc1's copy to store, acc2$/);
+    const s1 = i(/\[#1\] impl session: account acc1$/), s2 = i(/\[#2\] impl session: account acc1$/);
+    const before2 = i(/accounts sync: settings\.json — acc1's copy to store, acc2$/, s1 + 1);
+    assert.ok(start >= 0 && s1 > start && before2 > s1 && s2 > before2, `start ${start} < #1 ${s1} < sync ${before2} < #2 ${s2}\n${lines.join('\n')}`);
+    for (const d of [STORE, ACC1, ACC2]) {
+      assert.equal(json(path.join(d, 'settings.json')), '{"v":2}', `${d}: the session's rewrite carried over before the next session`);
+      assert.equal(json(path.join(d, 'settings.local.json')), '{"ok":true}', d);
+      assert.ok(!lstatSync(path.join(d, 'settings.json')).isSymbolicLink(), 'a real file, never a link');
+    }
+    assert.ok(lines.some((l) => /accounts sync: acc2 skills\/new-skill: moved to the store and linked$/.test(l)), lines.join('\n'));
+    assert.ok(lines.some((l) => /accounts sync: acc1 skills\/new-skill: linked$/.test(l)), lines.join('\n'));
+    for (const d of [ACC1, ACC2]) {
+      assert.ok(lstatSync(path.join(d, 'skills', 'new-skill')).isSymbolicLink(), d);
+      assert.equal(json(path.join(d, 'skills', 'new-skill', 'SKILL.md')), 'new');
+    }
+    assert.ok(lstatSync(path.join(STORE, 'skills', 'new-skill')).isDirectory());
+
+    // an empty settings.json in acc2, the newest copy: it never replaces the valid ones; reported once for both checks
+    const p2 = setup({ accounts: ACCOUNTS }, '', { keepAccounts: true });
+    writeFileSync(stateFile, JSON.stringify({ comments: [], issues: [{ number: 1, title: 'task 1', body: '', state: 'OPEN', labels: [L.ready] }] }));
+    delete process.env.FAKE_CLAUDE_WRITE;
+    writeFileSync(path.join(ACC2, 'settings.json'), '');
+    const r2 = await runOnce(p2);
+    assert.equal(r2.rc, 0, r2.lines.join('\n'));
+    assert.equal(json(path.join(STORE, 'settings.json')), '{"v":2}');
+    assert.equal(json(path.join(ACC1, 'settings.json')), '{"v":2}');
+    assert.equal(r2.lines.filter((l) => /accounts sync: settings\.json — acc2's copy is empty: it never replaces a non-empty valid copy$/.test(l)).length, 1, r2.lines.join('\n'));
+    assert.ok(!r2.lines.some((l) => /accounts sync: settings\.json — .*copy to/.test(l)), r2.lines.join('\n'));
+  } finally { delete process.env.FAKE_CLAUDE_WRITE; cleanup(); }
+});
+
+test('#498: a sync error on one item is logged once and the sessions still start', E2E, async () => {
+  const { p, cleanup } = await sharedSetup();
+  try {
+    const { defaultOps } = await import('../src/accounts-share.ts');
+    const later = new Date('2026-12-02T00:00:00Z');
+    writeFileSync(path.join(ACC1, 'settings.json'), '{"v":1}'); utimesSync(path.join(ACC1, 'settings.json'), later, later);
+    writeFileSync(path.join(ACC1, 'CLAUDE.md'), '# shared');
+    const busy = (f: string) => path.basename(path.dirname(f)).toLowerCase() === path.basename(ACC2).toLowerCase() && /settings\.json/.test(path.basename(f));
+    const ops = { ...defaultOps(), copyFile: (a: string, b: string) => {
+      if (busy(b)) throw Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' });
+      defaultOps().copyFile(a, b);
+    } };
+    const { rc, lines } = await capture(() => pooled((signal) => runPool(p as any, { workers: 1, watch: false, dryRun: false, signal, shareOps: ops })));
+    assert.equal(rc, 0, lines.join('\n'));
+    const errs = lines.filter((l) => /accounts sync: settings\.json skipped \(EBUSY\) — the session starts anyway; tried again before the next one$/.test(l));
+    assert.equal(errs.length, 1, lines.join('\n'));
+    assert.ok(lines.some((l) => /\[#1\] impl session: account acc1$/.test(l)) && lines.some((l) => /\[#2\] impl session: account acc1$/.test(l)), lines.join('\n'));
+    assert.ok(envs().length >= 2, 'both sessions ran');
+    assert.equal(json(path.join(ACC2, 'settings.json')), '{"v":0}', 'the busy copy is left as it was');
+    for (const d of [STORE, ACC2]) assert.equal(json(path.join(d, 'CLAUDE.md')), '# shared', 'the other items still synced');
+  } finally { cleanup(); }
 });
