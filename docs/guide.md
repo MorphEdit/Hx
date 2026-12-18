@@ -1220,6 +1220,13 @@ A hung test run cannot block anything: `ship.mjs` gives the tests `--test-timeou
 remembered for `--resume`) and the gate `gateMinutes` (default 45); past that the whole process tree is killed and the
 run counts as failed (exit 4 / a red gate marked "timed out").
 
+**A file that failed only under load.** Before a red or timed-out run makes `ship.mjs` exit 4, the test files
+node --test names as failed (spec or TAP output) are run again one at a time, alone: the same command with
+` "<file>"` appended (`npm test` gets ` -- "<file>"`) and `HX_TEST_CONCURRENCY=1`. Every file green alone: ship prints
+`ship: tests: N file(s) failed only under load: <files>`, records the tree as passed and goes on. A file red alone:
+exit 4 with that file's alone-run output after the main tail. No failed file named, or more than 5: exit 4 with no
+rerun. Ctrl+C during the rerun stops it (exit 130).
+
 **A held merge.** When an audited PR's merge fails its tests after the rebase, Hx first takes the gate's
 result for the default branch as it is now (testing it again when it has moved since the last run). If
 the gate is red and every failing test it can name in the PR's run also fails on the default branch, the
