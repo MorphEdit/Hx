@@ -144,6 +144,7 @@ hx status               # first `waiting on you: N question(s)` (each open needs
                         # `split    split #4 → #5, #6 (2h10m ago)`
                         # with `accounts` set, one `accounts` row per account (see Several Claude accounts)
 hx accounts             # each Claude account: 5 h / 7 d usage and resets, held or not, its sessions
+hx accounts share       # link the accounts' Claude folders to the shared store (backup and question first)
 hx run --dry-run        # the board and what would run next, without changing anything
 hx run                  # work the board until nothing is left, then exit
 hx run --watch          # keep running and pick up new or unblocked work
@@ -655,6 +656,47 @@ folder: the rows come from `~/.hx/accounts/` and `.hx/live.json` only.
 instead), and one line when `agentCli` is not `claude` (accounts are then ignored).
 
 Without `accounts`, nothing changes: hx adds no `CLAUDE_CONFIG_DIR`, and no account appears in any file or output.
+
+### Sharing one Claude state (`hx accounts share`)
+
+`hx accounts share [--dry-run] [--yes]` makes the accounts' Claude folders point at one shared store (`sharedStore`,
+default `~/.claude`), so a session started on one account can be resumed on another and every account sees the same
+transcripts, memory, agents and skills. Run it yourself, once, after setting `accounts`; running it again is safe.
+
+What is shared (the list lives in one constant, `SHARE_ITEMS` in `src/accounts-share.ts`):
+
+| In each account folder | What `hx accounts share` does |
+|---|---|
+| `projects`, `file-history`, `agents`, `commands`, `output-styles`, `plans`, `hooks` | the whole folder becomes a link to the store's folder (each only when the store or the account has it) |
+| `skills`, `plugins` | shared child by child: each folder inside is linked to the store's, except `synced` and names starting with `.` (`skills/synced` and `plugins/synced` are synced per account by the Claude app and never touched) |
+| `CLAUDE.md`, `settings.json`, `settings.local.json`, the files inside `plugins` | synced files: left as they are for now (a later release keeps them in sync by copying the newest over the others) |
+| `.credentials.json`, `.claude.json` | never touched: never read, printed, moved, linked or synced |
+| everything else (`cache`, `sessions`, `shell-snapshots`, …) | never touched |
+
+How it works:
+- **Refused while a runner is up.** When the `.hx/live.json` of this repo, or of any repo in `~/.hx/repos.json` or
+  `~/.hx/fleet.json`, names a live runner, it stops and names the repo: run `hx pause --now` there first (a
+  transcript being written must not be merged). `--dry-run` is not refused.
+- **The plan first.** Per account, each item and what will happen: `link to the store`, `merge into the store, then
+  link`, `move to the store, then link`, `already shared`, or `linked elsewhere: <target>` (a link to some other
+  folder: left as it is). An account whose folder is the store, or does not exist, is skipped. `--dry-run` prints the
+  plan and changes nothing.
+- **The first share** of an account folder (none recorded in `~/.hx/accounts-shared.json`) makes a full backup of
+  each such account folder to `~/.hx/backups/accounts-<time>/<name>/` — `.credentials.json` and `.claude.json`
+  included, copied byte for byte and never opened; the originals stay. Links are copied as links, so the store is not
+  copied through them. Then it asks `y/N` (`--yes` skips the question); `n` changes nothing.
+- **Links:** a junction on Windows (no admin rights needed), a symlink on macOS and Linux. A store item that is itself
+  a link is linked by the folder it resolves to.
+- **Merge before linking.** A real folder in an account is merged into the store's folder file by file: a file only in
+  the account moves to the store; identical files are kept once; on a conflict one copy is kept — for a `.jsonl`
+  transcript where one copy is the start of the other, the longer, otherwise the newer. The copy not kept goes to
+  `.hx-share-backup/<time>/` of its side (in the account folder or in the store), at the same relative path: nothing
+  is deleted. Then the emptied account folder becomes the link. When the store has no such folder, the account's
+  folder moves into the store and is linked.
+- **A folder in use** (Windows `EPERM` / `EBUSY`) is skipped and reported, the rest goes on, and the command exits 1:
+  run it again to finish.
+- The shared account folders are recorded in `~/.hx/accounts-shared.json`. A second run changes nothing and prints
+  `already shared` for every item.
 
 ## Agent CLIs
 

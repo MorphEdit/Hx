@@ -27,7 +27,8 @@ import { agentFor } from './agents/index.ts';
 import { ideaFrom, sessionPaths, sessionPrompt } from './grill.ts';
 import { formatSkills, installSkill } from './skills.ts';
 import { doctor, GITATTRIBUTES_LF, render } from './doctor.ts';
-import { accountLines, accountsRule, configuredAccounts, readAccountRows, startAccounts } from './accounts.ts';
+import { accountLines, accountsRule, configuredAccounts, readAccountRows, sharedStoreDir, startAccounts } from './accounts.ts';
+import { liveRunnerRepo, shareAccounts, type ShareOps } from './accounts-share.ts';
 import { healthPass, readHealth, renderResult } from './health.ts';
 import { crashRollback, hxRoot, installKind, readSelfUpdate, short, watchStatus } from './selfupdate.ts';
 import { addRepo, type Fleet, fleetDir, fleetFile, fleetWorkers, readFleet, readGithubHold, readHold, readRepos, registerRepo, removeRepo, sameRoot, slotsInUse, startFleetRun, writeFleet, writeRepos } from './fleet.ts';
@@ -86,6 +87,9 @@ const HELP = `usage: hx <command> [options]
                            questions waiting on you (answer one with a comment on its issue, e.g. "A")
   accounts                 each Claude account in the accounts setting: its 5 h and 7 d usage and when each resets,
                            held or not (until when, why), the sessions running on it
+  accounts share [--dry-run] [--yes]
+                           link the accounts' Claude folders (projects, skills, …) to the shared store: a full
+                           backup and a question the first time, a merge (conflicts to a backup folder), links
   pause [--now]            stop claiming new work; running sessions finish (--now: they commit,
                            push and leave a handoff note, then stop). Works on a running hx run.
   resume                   clear a pause; then hx run continues where it stopped
@@ -740,10 +744,12 @@ ${tl}`);
 }
 
 const ACCOUNTS_USAGE = 'usage: hx accounts';
+const SHARE_USAGE = 'usage: hx accounts share [--dry-run] [--yes]';
 
-/** `hx accounts`: one row per configured account, as in hx status. */
-export function accountsCmd(args: string[], p?: ReturnType<typeof loadProject>): number {
+/** `hx accounts`: one row per configured account, as in hx status. `hx accounts share`: accountsShareCmd. */
+export function accountsCmd(args: string[], p?: ReturnType<typeof loadProject>, io?: ShareIo): number | Promise<number> {
   if (args[0] === '--') args = args.slice(1); // the end of options: nothing follows it here
+  if (args[0] === 'share') return accountsShareCmd(args.slice(1), p, io);
   if (args.length === 1 && (args[0] === '-h' || args[0] === '--help')) { console.log(ACCOUNTS_USAGE); return 0; }
   if (args.length) { console.error(`hx accounts: unknown ${args[0].startsWith('-') ? 'option' : 'subcommand'} ${args[0]}
 ${ACCOUNTS_USAGE}`); return 2; }
@@ -755,6 +761,37 @@ ${ACCOUNTS_USAGE}`); return 2; }
   const live = readLive(p.stateDir);
   for (const l of accountLines(readAccountRows(c, live && pidAlive(live.pid) ? live : null), Date.now(), '')) console.log(l);
   return 0;
+}
+
+export interface ShareIo { ask?: (q: string) => Promise<boolean>; log?: (line: string) => void; ops?: ShareOps }
+
+/** `hx accounts share [--dry-run] [--yes]`: refused while a runner is up on this machine (not with --dry-run), then
+ *  shareAccounts over the configured accounts. */
+export async function accountsShareCmd(args: string[], p?: ReturnType<typeof loadProject>, io: ShareIo = {}): Promise<number> {
+  const out = io.log ?? ((l: string) => console.log(l));
+  let dryRun = false, yes = false, ended = false;
+  for (const a of args) {
+    if (!ended && a === '--') ended = true;
+    else if (!ended && a === '--dry-run') dryRun = true;
+    else if (!ended && a === '--yes') yes = true;
+    else if (!ended && (a === '-h' || a === '--help')) { console.log(SHARE_USAGE); return 0; }
+    else { console.error(`hx accounts share: unknown ${!ended && a.startsWith('-') ? 'option' : 'argument'} ${a}
+${SHARE_USAGE}`); return 2; }
+  }
+  p ??= loadProject();
+  const c = p.config;
+  if (!configuredAccounts(c).length) { out('no accounts set: nothing to share (see "accounts" in docs/guide.md)'); return 0; }
+  const rule = accountsRule(c.accounts);
+  if (rule) { console.error(`hx accounts share: the accounts list in .hx/config.json is invalid: ${rule}`); return 1; }
+  if (!dryRun) {
+    const up = liveRunnerRepo(p.root);
+    if (up) {
+      console.error(`hx accounts share: a runner is up in ${up.root} (pid ${up.pid}) — a transcript it writes must not be merged. Run hx pause --now there, wait for it to stop, then try again (--dry-run shows the plan meanwhile).`);
+      return 1;
+    }
+  }
+  return shareAccounts({ accounts: configuredAccounts(c), store: sharedStoreDir(c), dryRun, yes, log: out, ops: io.ops,
+    ask: io.ask ?? (async (q) => /^y(es)?$/i.test((await ask(q)).trim())) });
 }
 
 const dur = (ms?: number) => (ms === undefined ? '-' : fmtDuration(ms));
