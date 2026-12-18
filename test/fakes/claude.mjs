@@ -61,8 +61,9 @@
 // FAKE_CLAUDE_START_MS delays the stall mode's start, as a slow node startup on a loaded machine does.
 // CLAUDE_CONFIG_DIR (#491): the account folder a session runs on. <that folder>/fake-answer.json scripts the account's
 // answers: {"answer":"allowed","utilization":0.3,"window":"five_hour","resetsAt":N} reports that reading on every turn,
-// then the turn goes on as usual; {"answer":"rejected","resetsAt":N} ends the turn at its usage limit (as
-// FAKE_CLAUDE_MODE=limit, with that resetsAt); {"answer":"401"} ends it with an auth failure (API 401) before anything ran.
+// then the turn goes on as usual; {"answer":"rejected","resetsAt":N} (or "resetsIn":<seconds from the turn>) ends the turn at its usage limit (as
+// FAKE_CLAUDE_MODE=limit, with that resetsAt); {"answer":"limited"} ends it at its limit with no rate_limit_event (only
+// the result's text says so); {"answer":"401"} ends it with an auth failure (API 401) before anything ran.
 // FAKE_CLAUDE_SPAWNS=<file>: each turn's process appends {sid, account, configDir, start, end} (ms) as it exits;
 // account: the folder's base name, null (and configDir null) without CLAUDE_CONFIG_DIR.
 import { spawn, spawnSync } from 'node:child_process';
@@ -150,7 +151,12 @@ process.stdin.on('data', (d) => (prompt += d)).on('end', () => {
     return;
   }
   if (answer?.answer === 'rejected') {
-    out({ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', resetsAt: Number(answer.resetsAt ?? 4102444800), rateLimitType: answer.window ?? 'five_hour' } });
+    const resetsAt = answer.resetsIn !== undefined ? Math.ceil(Date.now() / 1000) + Number(answer.resetsIn) : Number(answer.resetsAt ?? 4102444800);
+    out({ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', resetsAt, rateLimitType: answer.window ?? 'five_hour' } });
+    out({ type: 'result', subtype: 'error_during_execution', is_error: true, result: "You've hit your session limit", num_turns: 0, usage, total_cost_usd: 0 });
+    return;
+  }
+  if (answer?.answer === 'limited') {
     out({ type: 'result', subtype: 'error_during_execution', is_error: true, result: "You've hit your session limit", num_turns: 0, usage, total_cost_usd: 0 });
     return;
   }

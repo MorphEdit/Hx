@@ -312,3 +312,51 @@ test('readAccountState: a state file that starts with a BOM is read', E2E, () =>
   writeFileSync(accountStateFile(a.configDir), '\uFEFF' + JSON.stringify({ windows: { five_hour: { utilization: 0.9, resetsAt: 4102444800, at: 1 } } }));
   assert.equal(readAccountState(a.configDir).windows.five_hour?.utilization, 0.9);
 });
+
+test('accountPicker.earliest (#492): undefined while one is eligible; when every account is held, the one free first and when', E2E, () => {
+  const states: Record<string, AccountState> = { acc1: st491(0.1), acc2: st491(0.2) };
+  const p = accountPicker([B1, B2], 0.9, () => {}, { exists: () => true, state: (a) => states[a.name], now: () => T491 });
+  assert.equal(p.earliest(), undefined);
+  states.acc1 = st491(0.1, 0, T491 + 120_000);
+  assert.equal(p.earliest(), undefined, 'acc2 is still eligible');
+  states.acc2 = st491(0.2, 0, T491 + 60_000);
+  assert.deepEqual(p.earliest(), { account: B2, until: T491 + 60_000 });
+  states.acc2 = st491(0.95); // at usagePauseAt: blocked until its five-hour window resets, an hour away
+  assert.deepEqual(p.earliest(), { account: B1, until: T491 + 120_000 });
+  states.acc1 = st491(0.1, 0, T491 + 2 * 3_600_000);
+  assert.deepEqual(p.earliest(), { account: B2, until: T491 + 3_600_000 });
+});
+
+test('accountPicker skip (#492): a skipped account is never picked nor ordered, with no line; every one skipped: nothing to pick', E2E, () => {
+  const lines: string[] = [];
+  const out = new Set<string>();
+  const p = accountPicker([B1, B2], 0.9, (l) => lines.push(l), { exists: () => true, state: () => st491(0), now: () => T491, skip: (a) => out.has(a.name) });
+  assert.equal(p.pick()?.name, 'acc1');
+  out.add('acc1');
+  assert.equal(p.pick()?.name, 'acc2');
+  assert.deepEqual(p.order().map((a) => a.name), ['acc2']);
+  out.add('acc2');
+  assert.equal(p.pick(), undefined);
+  assert.deepEqual(p.order(), []);
+  assert.equal(p.earliest(), undefined);
+  assert.deepEqual(lines, []);
+});
+
+test('claude agent (#492): a 401 or 403 result is fatal and an auth failure; a 400 or 404 is fatal only', E2E, async () => {
+  const { claude } = await import('../src/agents/claude.ts');
+  for (const [status, auth] of [[401, true], [403, true], [400, false], [404, false]] as const) {
+    const res: any = {};
+    claude.turn({ timeoutMs: 600_000 } as any).line(JSON.stringify({ type: 'result', subtype: 'success', is_error: true, api_error_status: status, num_turns: 0, result: 'x' }), res);
+    assert.equal(res.fatal, true, String(status));
+    assert.equal(!!res.authFailed, auth, String(status));
+  }
+});
+
+test('docs (#492): the guide describes per-account holds, the all-held wait and the login-failed hold', E2E, async () => {
+  const { docsText } = await import('./docs-text.ts');
+  const d = docsText();
+  const sec = d.slice(d.indexOf('## Several Claude accounts'), d.indexOf('## Agent CLIs'));
+  for (const w of ['Holds per account', 'usage limit reached', '~/.hx/accounts/', 'all accounts at their limit — no new claims until',
+    'login failed', 'held until restart', 'accountHolds', 'hold.json', 'github-hold.json'])
+    assert.ok(sec.includes(w), w);
+});

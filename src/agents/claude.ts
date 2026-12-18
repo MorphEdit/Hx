@@ -4,6 +4,8 @@ import type { AgentCli, AgentTurn } from './types.ts';
 
 // API statuses that no retry and no other issue can fix: bad request (e.g. model not supported), auth, not found
 const FATAL_STATUS = new Set([400, 401, 403, 404]);
+// the fatal statuses that are the account's login, not the setup: with accounts only that account is held (#492)
+const AUTH_STATUS = new Set([401, 403]);
 
 const LIMIT_TEXT = /usage limit|hit your [a-z]+ limit|limit reached|out of (usage )?credits/i;
 
@@ -86,6 +88,7 @@ function claudeTurn(o: TurnOptions): AgentTurn {
         if (!res.ok) {
           res.error = `${ev.api_error_status ? `API ${ev.api_error_status}` : ev.subtype}: ${String(ev.result ?? '').slice(0, 500)}`;
           if (FATAL_STATUS.has(Number(ev.api_error_status))) res.fatal = true;
+          if (AUTH_STATUS.has(Number(ev.api_error_status))) res.authFailed = true;
         }
         if (typeof ev.result === 'string' && ev.result) {
           final = ev.result;

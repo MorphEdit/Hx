@@ -509,7 +509,8 @@ hx fleet dashboard [--port N] [--open]   # = hx dashboard --fleet: every repo of
   else `hx fleet workers`). A slot left by a runner that died is taken over.
 - **Shared usage hold.** A usage limit is per account, not per repo: when one runner hits it (or its
   usage window passes `usagePauseAt`), it writes `~/.hx/fleet/hold.json` and every other runner stops
-  claiming until the same time. `hx fleet status` shows the hold.
+  claiming until the same time. `hx fleet status` shows the hold. A runner with `accounts` set neither writes
+  nor obeys it: its holds are per account (see [Several Claude accounts](#several-claude-accounts)).
 - **Shared GitHub hold.** The GitHub API budget is per account too: a runner whose budget falls below
   `ghReservePct` writes `~/.hx/fleet/github-hold.json`, and every other runner claims nothing until its
   reset. `hx fleet status` shows it next to the usage hold.
@@ -554,13 +555,36 @@ them in `.hx/config.json`:
 **How a session's account is chosen.** Before every claude session hx starts (impl, audit, triage, the PRD roles, a
 gate fix, the self-review), it takes the first account of the pick order and runs the session with
 `CLAUDE_CONFIG_DIR` set to that account's folder. A checkpoint turn runs on its session's account. When no account
-is eligible, the one that becomes eligible first is used (holding an account and moving a session to another one
-come later). An account folder deleted while `hx run` runs is skipped from the next pick with one log line; while
-no account folder is left, nothing new is claimed.
+is eligible, nothing new is claimed (see the holds below). An account folder deleted while `hx run` runs is skipped
+from the next pick with one log line; while no account folder is left, nothing new is claimed.
 
 With `budgetGate` on, an action's forecast is checked against each account's own readings and calibration (the
 readings and usage records of that account), in pick order: it runs on the first account it fits, and is skipped only
 when it fits none (`budget: not starting #N impl — … on acc1; it fits no account`).
+
+**Holds per account.** With `accounts` set, a usage limit holds the account, never the whole pool:
+- A session whose account answers `rejected` (Claude's usage-limit event), or whose turn ends at its usage limit,
+  holds that account until the limit's reset (30 minutes from now when Claude gives no reset time), reason
+  `usage limit reached`. A reading at or above `usagePauseAt` holds it the same way, reason
+  `usage 95% on the five_hour window`; sessions already running on it go on. Logged once:
+  `account acc1: usage limit reached — no new sessions on it until 14:05`.
+- The hold is written to the account's state in `~/.hx/accounts/`, so every runner on the machine that lists the same
+  folder (under any name) honours it. A hold is never shortened.
+- New sessions go to the accounts with room. The session that hit the limit is handed back as without accounts, and
+  picked up again on another account.
+- **All accounts held.** When no account is eligible, nothing is claimed: the pool waits until the first account's
+  hold or full window ends, and logs once `all accounts at their limit — no new claims until 14:05 (acc2)`
+  (`hx status` shows the same wait). Once that account resets, claims start again.
+- **A failed login** (Claude answers 401 or 403) holds that account for this `hx run` only, reason `login failed`:
+  the hold is kept in the runner's memory, not in the account's state file, so other runners still use the account,
+  and it ends when the runner exits (log in again, then restart `hx run`). The pool goes on with the other accounts;
+  it stops (`STOPPED: Claude rejected the setup`) only when every account's login has failed. `.hx/live.json` lists
+  these holds in `accountHolds`, and `hx status` shows `account  acc1 held until restart (login failed)`.
+- In a fleet, a runner with `accounts` neither writes nor obeys the usage hold in `~/.hx/fleet/hold.json` (that file
+  is the login of the runners without `accounts`); it reads the account state files instead. `github-hold.json` is
+  unchanged.
+
+Without `accounts`, a usage limit holds the whole pool, a 401 stops it, and a fleet runner shares `hold.json`, as before.
 
 **Where the account shows.**
 - The per-issue log (`run.log`): `[#N] impl session: account acc1` as each session starts (`self-review: account acc1`).
@@ -698,7 +722,8 @@ that unpushed work may be lost (`git fsck --lost-found`). Packed refs and `hx/ga
 
 **Usage limits:** Hx reads Claude's usage-window events. Once a window is `usagePauseAt` full (90% by
 default), it claims nothing new until the window resets; running sessions carry on. If a session hits
-the limit anyway, its issue is handed back and picked up again after the reset.
+the limit anyway, its issue is handed back and picked up again after the reset. With `accounts` set, only that
+account is held and claims go on with the others (see [Several Claude accounts](#several-claude-accounts)).
 
 **GitHub budget reserve:** Hx reads the GitHub API budget (`gh api rate_limit`, which costs nothing).
 While the `core` or `graphql` bucket has less than `ghReservePct` of its limit left (20% by default), it
@@ -1472,7 +1497,7 @@ it reads. So Hx only works on text from **trusted accounts**: your `gh` login pl
 - `.hx/selfupdate.json` — the last self-update line, the shas (or tags) whose runner did not start (`bad`), the sha a rollback left the checkout at, the open watch window (`watch`), the last rollback (`rollback`) and the last good version (`good`); `.hx/selfupdate-ready` is the new runner's ready marker
 - `.hx/selfreview.json` — the head of `origin/<default>` the last self-review reviewed, and when: `{ sha, at }`
 - `.hx/run.log` — the `hx run` log, `<ISO time> [#n] message` per line (rotated to `run.log.1` past 2 MiB), read by `hx dashboard`
-- `~/.hx/fleet/hold.json` — the shared usage hold of `hx fleet run` (`{ until, reason, repo }`); every runner copies it
+- `~/.hx/fleet/hold.json` — the shared usage hold of `hx fleet run` (`{ until, reason, repo }`); every runner without `accounts` copies it
 - `~/.hx/fleet/github-hold.json` — the shared GitHub hold, same shape: written by a runner whose GitHub API budget is
   below `ghReservePct` or that is waiting out a rate limit; every runner claims nothing until its `until`
 - `~/.hx/accounts/<key>.json` — one account's machine-wide state (with `accounts` set): the latest reading per usage window

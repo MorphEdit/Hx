@@ -238,13 +238,17 @@ export interface AccountPicker {
   /** The account a new session runs on: `prefer` when it is still eligible (the budget gate's fit), else the first of
    *  order(); undefined when no account folder is left. */
   pick(prefer?: string): Account | undefined;
+  /** When no usable account is eligible: the one that becomes eligible first and when (ms epoch) (#492). Undefined
+   *  while one is eligible, or when no account is usable (folders gone, or every one skipped). */
+  earliest(): { account: Account; until: number } | undefined;
 }
 
 export function accountPicker(accounts: Account[], pauseAt: number, log: (line: string) => void,
-  o: { exists?: (p: string) => boolean; state?: (a: Account) => AccountState; now?: () => number } = {}): AccountPicker {
+  o: { exists?: (p: string) => boolean; state?: (a: Account) => AccountState; now?: () => number; skip?: (a: Account) => boolean } = {}): AccountPicker {
   const exists = o.exists ?? existsSync, state = o.state ?? ((a: Account) => readAccountState(a.configDir)), now = o.now ?? Date.now;
   const gone = new Set<string>();
-  const usable = () => accounts.filter((a) => {
+  // skip: an account out of this run (its login failed, #492): never picked, never logged as gone
+  const usable = () => accounts.filter((a) => !o.skip?.(a)).filter((a) => {
     const ok = exists(accountDir(a));
     if (ok) gone.delete(a.name);
     else if (!gone.has(a.name)) { gone.add(a.name); log(`account ${a.name} skipped: its folder ${accountDir(a)} no longer exists`); }
@@ -264,6 +268,11 @@ export function accountPicker(accounts: Account[], pauseAt: number, log: (line: 
     pick: (prefer) => {
       const r = ranked();
       return (prefer ? r.eligible.find((a) => a.name === prefer) : undefined) ?? r.all[0];
+    },
+    earliest: () => {
+      const list = usable(), t = now();
+      const states = new Map(list.map((a) => [a.name, state(a)]));
+      return pickAccounts(list, (a) => states.get(a.name), pauseAt, t).earliest;
     },
   };
 }
