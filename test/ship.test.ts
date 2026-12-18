@@ -3,7 +3,7 @@ import { E2E, alive } from './isolate.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -320,4 +320,52 @@ test('ship: a merge that keeps failing with the head up to date with the base ex
   assert.equal(b.mergeRefused, 6, 'five merges, then the auto-merge fallback');
   assert.equal(b.prs[0].state, 'OPEN');
   assert.equal(b.issues[0].state, 'OPEN');
+});
+
+// ---- the alone-rerun of failed test files (#500) ----
+const LOADTEST = path.join(here, 'fakes', 'loadtest.mjs');
+// t/f1..f<n>.test.mjs exist in the worktree; the fake fails all of them in a full run, records each call in calls.log
+function loadEnv(n: number) {
+  const env = setup();
+  mkdirSync(path.join(env.wt, 't'));
+  for (let i = 1; i <= n; i++) writeFileSync(path.join(env.wt, 't', `f${i}.test.mjs`), '// test\n');
+  const log = path.join(env.tmp, 'calls.log'), trees = path.join(env.tmp, 'trees.jsonl');
+  const run = (mode: string) => spawnSync(process.execPath, [SHIP, '--repo', 'me/app', '--base', 'main', '--issue', '7', '--title', 'feat: thing',
+    '--test', `node "${LOADTEST}" "${log}" ${mode} ${n}`], { cwd: env.wt, encoding: 'utf8', timeout: 300_000,
+    env: { ...process.env, HX_FAKE_STATE: env.board, HX_GH_BIN: FAKE_GH, HX_TESTED_TREES: trees, HX_TEST_CONCURRENCY: '4' } });
+  const calls = () => readFileSync(log, 'utf8').trim().split('\n');
+  const records = () => readFileSync(trees, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  return { env, run, calls, records };
+}
+
+test('ship: files that fail only beside the others pass alone (HX_TEST_CONCURRENCY=1): exit 0, the "failed only under load" line, the tree recorded as passed', E2E, () => {
+  const { env, run, calls, records } = loadEnv(2);
+  const r = run('load');
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /^ship: tests: 2 file\(s\) failed only under load: t\/f1\.test\.mjs, t\/f2\.test\.mjs$/m);
+  assert.match(r.stdout, /SHIPPED #7 via PR #100/);
+  assert.deepEqual(calls(), ['full', 'alone t/f1.test.mjs 1', 'alone t/f2.test.mjs 1'], 'one full run, then each file alone, one at a time');
+  assert.deepEqual(records().map((x) => x.ok), [true]);
+  assert.equal(board(env).prs[0].state, 'MERGED');
+});
+
+test('ship: a file that fails alone too exits 4 with the alone-run output after the main tail, nothing pushed', E2E, () => {
+  const { env, run, calls, records } = loadEnv(1);
+  const r = run('real');
+  assert.equal(r.status, 4, r.stderr);
+  assert.match(r.stderr, /ship: tests failed after rebasing[\s\S]*✖ t\/f1\.test\.mjs \(12\.5ms\)[\s\S]*ship: tests: t\/f1\.test\.mjs failed alone too:\nALONE-FAIL t\/f1\.test\.mjs/);
+  assert.doesNotMatch(r.stdout, /only under load/);
+  assert.deepEqual(calls(), ['full', 'alone t/f1.test.mjs 1']);
+  assert.deepEqual(records().map((x) => x.ok), [false]);
+  assert.doesNotMatch(remoteHeads(env), /issue\/7/);
+});
+
+test('ship: more than 5 failed files exits 4 without running anything again', E2E, () => {
+  const { env, run, calls, records } = loadEnv(6);
+  const r = run('load');
+  assert.equal(r.status, 4, r.stderr);
+  assert.match(r.stderr, /ship: tests failed after rebasing/);
+  assert.deepEqual(calls(), ['full'], 'exactly one run');
+  assert.deepEqual(records().map((x) => x.ok), [false]);
+  assert.doesNotMatch(remoteHeads(env), /issue\/7/);
 });

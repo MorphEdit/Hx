@@ -22,11 +22,19 @@
 // `ship: tests: tree <short> already passed (<at>) — skipped`. --no-merge and a plain ship always run them; with the
 // variable unset ship neither records nor skips.
 //
+// A red or timed-out run is not taken at once (#500): the test files it names as failed (node --test's spec or TAP
+// output, src/rerun.ts) are run again one at a time, alone — the same command with ` "<file>"` appended (`npm test`
+// gets ` -- "<file>"`) and HX_TEST_CONCURRENCY=1. Every file green alone: `ship: tests: N file(s) failed only under
+// load: <files>`, the tree is recorded as passed and ship goes on as if the tests passed. A file red alone: exit 4 with
+// its alone-run's output after the main tail. No failed file found, or more than 5: exit 4 with no rerun. Ctrl+C
+// during the rerun kills the running file's tree and stops ship (exit 130).
+//
 // Exit codes, each with a one-line reason on stderr:
 //   0 shipped · 2 bad arguments · 3 rebase conflict (rebase aborted; resolve by hand, then re-run)
 //   4 tests failed on the rebased branch, or ran past --test-timeout <minutes> (default 45; the whole
-//     process tree is killed) — output tail printed · 5 a git/gh step failed, or the merge still fails with the head
-//     up to date with the base (a base that moved during the merge is rebased, tested and merged again, up to 3 times)
+//     process tree is killed) — output tail printed, then the alone-run's output of each file red alone too
+//   5 a git/gh step failed, or the merge still fails with the head up to date with the base (a base that moved
+//     during the merge is rebased, tested and merged again, up to 3 times)
 //
 // A gh call that hits a GitHub rate limit is waited out and retried (scripts/ghwait.mjs): one stderr line per wait,
 // at most HX_GH_WAIT_MAX_SECONDS (default 90) of waiting per run. Past that cap it prints `rate limited until HH:MM`
@@ -37,6 +45,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { ghCaller } from './ghwait.mjs';
 import { appendTestedTree, passedTree } from '../src/tested.ts';
+import { failedFiles, planRerun, rerunAlone } from '../src/rerun.ts';
 
 const args = process.argv.slice(2);
 const opt = (n) => { const i = args.indexOf(`--${n}`); return i < 0 ? undefined : args[i + 1]; };
@@ -178,16 +187,32 @@ for (let pass = 0; ; pass++) {
       child.on('error', (e) => { out += String(e.message); done(1); });
       child.on('close', (code) => done(code));
     });
-    const tail = () => t.out.trim().split('\n').slice(-40).join('\n');
-    record(!t.timedOut && t.status === 0);
-    if (t.timedOut) {
-      console.error(`ship: tests timed out after ${+(testTimeoutMs / 60_000).toFixed(2)} min (\`${testCmd}\`), process tree killed:\n${tail()}`);
-      process.exit(4);
+    const tailOf = (s) => s.trim().split('\n').slice(-40).join('\n');
+    const failed = () => {
+      if (t.timedOut) console.error(`ship: tests timed out after ${+(testTimeoutMs / 60_000).toFixed(2)} min (\`${testCmd}\`), process tree killed:\n${tailOf(t.out)}`);
+      else console.error(`ship: tests failed after rebasing on origin/${base} (\`${testCmd}\`):\n${tailOf(t.out)}`);
+    };
+    let passed = !t.timedOut && t.status === 0;
+    if (!passed) {
+      // each failed file again alone before the failure counts; none found, or more than MAX_RERUN: red as is
+      const plan = planRerun(failedFiles(t.out, process.cwd()));
+      if (!plan) { record(false); failed(); process.exit(4); }
+      say(`tests: ${plan.length} file(s) failed; running each again alone: ${plan.join(', ')}`);
+      const stop = new AbortController();
+      const onInt = () => stop.abort();
+      process.on('SIGINT', onInt);
+      const rr = await rerunAlone(plan, testCmd, { env: process.env, timeoutMs: testTimeoutMs, signal: stop.signal });
+      process.off('SIGINT', onInt);
+      if (rr.aborted) { record(false); console.error('ship: tests: the alone-rerun was stopped (Ctrl+C)'); process.exit(130); }
+      if (rr.red.length) {
+        record(false); failed();
+        for (const r of rr.red) console.error(`ship: tests: ${r.file} failed alone too:\n${tailOf(r.output)}`);
+        process.exit(4);
+      }
+      say(`tests: ${rr.green.length} file(s) failed only under load: ${rr.green.join(', ')}`);
+      passed = true;
     }
-    if (t.status !== 0) {
-      console.error(`ship: tests failed after rebasing on origin/${base} (\`${testCmd}\`):\n${tail()}`);
-      process.exit(4);
-    }
+    record(passed);
     say('tests pass');
   }
 
