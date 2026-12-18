@@ -245,8 +245,9 @@ test('hx accounts: prints the rows; unknown subcommands and options print usage 
   assert.equal(r.rc, 0, r.err);
   const lines = r.out.split('\n');
   assert.equal(lines.length, 2, r.out);
-  assert.match(lines[0], /^acc1 {2}5h 42% resets .+ · 7d 10% resets .+ · held until .+ \(usage limit reached\) · 1 session \(#12 impl\)$/);
-  assert.equal(lines[1], 'acc2  5h – · 7d – · not held · no session');
+  // each row ends with the sharing state (#501): these account folders do not exist
+  assert.match(lines[0], /^acc1 {2}5h 42% resets .+ · 7d 10% resets .+ · held until .+ \(usage limit reached\) · 1 session \(#12 impl\) · sharing not checked$/);
+  assert.equal(lines[1], 'acc2  5h – · 7d – · not held · no session · sharing not checked');
   for (const bad of [['share-x'], ['--nope'], ['-'], ['-x'], ['--', 'x']]) {
     const b = await capture(() => accountsCmd(bad, p as any));
     assert.equal(b.rc, 2, bad.join(' '));

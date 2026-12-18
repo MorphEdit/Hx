@@ -17,10 +17,11 @@ const git = (cwd: string, ...a: string[]) => execFileSync('git', a, { cwd, encod
 
 let n = 0;
 /** One `hx run` on a repo with one ready issue; authStatus goes to the fake gh, config over the defaults. */
-function run(o: { authStatus?: string; config?: object; homeDirs?: string[] } = {}) {
+function run(o: { authStatus?: string; config?: object; homeDirs?: string[]; homeFiles?: Record<string, string> } = {}) {
   const base = path.join(tmp, `r${++n}`);
   mkdirSync(base);
   for (const d of o.homeDirs ?? []) mkdirSync(path.join(base, 'home', d), { recursive: true });
+  for (const [f, body] of Object.entries(o.homeFiles ?? {})) { mkdirSync(path.dirname(path.join(base, 'home', f)), { recursive: true }); writeFileSync(path.join(base, 'home', f), body); }
   const origin = path.join(base, 'origin.git'), root = path.join(base, 'app');
   git(base, 'init', '-q', '--bare', '-b', 'main', origin);
   git(base, 'clone', '-q', origin, root);
@@ -119,6 +120,16 @@ test('hx run with one account folder missing logs one line for it and goes on', 
   assert.equal(r.code, 0, r.out);
   assert.equal(r.out.match(/account acc1 skipped: its folder .*\.claude-acc1 does not exist/g)?.length, 1, r.out);
   assert.doesNotMatch(r.out, /account acc2 skipped/);
+  assert.match(r.out, /hx pool up/);
+  assert.deepEqual(r.closed, [1]);
+});
+
+// each account in the doctor (#501): notes only, never a reason for the startup gate to stop
+test('hx run with a missing account folder, an account not logged in (empty .credentials.json) and unshared items starts and builds the issue', E2E, () => {
+  const r = run({ config: { accounts: [{ name: 'acc1', configDir: '~/.claude-acc1' }, { name: 'acc2', configDir: '~/.claude-acc2' }] },
+    homeFiles: { '.claude-acc2/.credentials.json': '', '.claude-acc2/projects/p/x.jsonl': '{}\n', '.claude/projects/q/y.jsonl': '{}\n', '.claude/settings.json': '{}' } });
+  assert.equal(r.code, 0, r.out);
+  assert.doesNotMatch(r.out, /a required check failed/);
   assert.match(r.out, /hx pool up/);
   assert.deepEqual(r.closed, [1]);
 });

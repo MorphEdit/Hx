@@ -905,3 +905,57 @@ function hasLeftover(dir: string): boolean {
   }
   return false;
 }
+
+// --- the sharing state (#501): what hx doctor and hx accounts show, from the share planner ---
+
+/** One shared item of an account as hx doctor shows it: `shared` (linked to the store's item, or a synced file in sync
+ *  with the store's copy), `missing` (not shared yet: hx accounts share does it; `note` says why), or `elsewhere` (a
+ *  link to another place, `note` its target: hx accounts share leaves it). */
+export interface SharingItem { rel: string; state: 'shared' | 'missing' | 'elsewhere'; note?: string }
+/** An account's sharing state. `skipped`: `missing` (no folder: not checked) or `store` (the account is the store). */
+export interface AccountSharing { account: Account; dir: string; items: SharingItem[]; skipped?: 'missing' | 'store' }
+
+/** The state of one synced file for the account, from its copies [store, account] (scanCopies); null when neither
+ *  side has it. A copy that is the store's own file (through a link) is shared. */
+export function syncedState(rel: string, store: SyncCopy, acct: SyncCopy): SharingItem | null {
+  if (store.state === 'none' && acct.state === 'none') return null;
+  if (acct.state === 'skip' && !acct.note) return { rel, state: 'shared' };
+  if (acct.state === 'skip') return { rel, state: 'missing', note: `the account's is ${acct.note}` };
+  if (acct.state === 'none') return { rel, state: 'missing', note: 'not in the account' };
+  if (store.state !== 'file') return { rel, state: 'missing', note: store.state === 'none' ? 'not in the store' : `the store's is ${store.note ?? 'not a file'}` };
+  return acct.hash === store.hash ? { rel, state: 'shared' } : { rel, state: 'missing', note: 'differs from the store\'s copy' };
+}
+
+/** The sharing state of one account (pure over the planner's output): each planned folder item (`already` is shared,
+ *  `elsewhere` is linked elsewhere, any other action is missing), then each synced file (syncedState). */
+export function sharingOf(plan: AccountPlan, files: { rel: string; store: SyncCopy; account: SyncCopy }[]): AccountSharing {
+  const base = { account: plan.account, dir: plan.dir };
+  if (plan.skipped) return { ...base, items: [], skipped: plan.skipped.startsWith('it is the shared store') ? 'store' : 'missing' };
+  const items: SharingItem[] = plan.items.map((i): SharingItem =>
+    i.action === 'already' ? { rel: i.rel, state: 'shared' }
+      : i.action === 'elsewhere' ? { rel: i.rel, state: 'elsewhere', note: i.note }
+        : { rel: i.rel, state: 'missing', note: actionText(i) });
+  for (const f of files) { const s = syncedState(f.rel, f.store, f.account); if (s) items.push(s); }
+  return { ...base, items };
+}
+
+/** An account's sharing state read from the folders: the share plan against the store and the synced files' copies.
+ *  Only the shared items are looked at (never .credentials.json or .claude.json). */
+export function accountSharing(account: Account, store: string): AccountSharing {
+  const plan = planAccount(account, store);
+  if (plan.skipped) return sharingOf(plan, []);
+  const sides = syncSides(store, [{ name: account.name, dir: plan.dir }]);
+  const files = syncedRels(sides).map((rel) => { const [s, a] = scanCopies(rel, sides); return { rel, store: s, account: a }; });
+  return sharingOf(plan, files);
+}
+
+/** The items not shared (missing or linked elsewhere). */
+export const unsharedItems = (s: AccountSharing) => s.items.filter((i) => i.state !== 'shared');
+
+/** The sharing state in a few words (hx accounts): `shared`, `N items not shared`, or `sharing not checked` (no folder). */
+export function sharingText(s: AccountSharing): string {
+  if (s.skipped === 'missing') return 'sharing not checked';
+  if (s.skipped === 'store') return 'shared (the store)';
+  const n = unsharedItems(s).length;
+  return n ? `${n} item${n === 1 ? '' : 's'} not shared` : 'shared';
+}
