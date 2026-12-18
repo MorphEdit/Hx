@@ -171,7 +171,7 @@ function emptyState(configDir: string): AccountState { return { configDir: resol
 /** The account's state; an empty one when its file is missing or unparsable. Only known fields are kept. */
 export function readAccountState(configDir: string): AccountState {
   let raw: any;
-  try { raw = JSON.parse(readFileSync(accountStateFile(configDir), 'utf8')); } catch { return emptyState(configDir); }
+  try { raw = JSON.parse(readFileSync(accountStateFile(configDir), 'utf8').replace(/^\uFEFF/, '')); } catch { return emptyState(configDir); }
   const s = emptyState(configDir);
   if (raw && typeof raw.name === 'string') s.name = raw.name;
   for (const [w, r] of Object.entries(raw?.windows ?? {}) as [string, any][])
@@ -215,4 +215,55 @@ export function writeAccountHold(a: Account, h: AccountHold): boolean {
 /** The account's hold in force at now: null when none, or when its `until` has passed. */
 export function readAccountHold(configDir: string, now = Date.now()): AccountHold | null {
   return holdInForce(readAccountState(configDir), now);
+}
+
+// --- a run's accounts (#491): which accounts hx run uses and the pick before each session ---
+
+/** The accounts a run uses: [] without `accounts`, and [] when the agent CLI cannot run on an account (`accountEnv`
+ *  unset: accounts are ignored, one line). With accounts and the shell's own CLAUDE_CONFIG_DIR set, one line says
+ *  hx's per-session folder wins. `accounts` is the list hx run's start kept (startAccounts: existing folders). */
+export function runAccounts(accounts: Account[], agent: { name: string; accountEnv?: unknown }, env: NodeJS.ProcessEnv,
+  log: (line: string) => void): Account[] {
+  if (!accounts.length) return [];
+  if (!agent.accountEnv) { log(`accounts: ignored — agentCli is ${agent.name}, accounts work with claude only`); return []; }
+  if (env.CLAUDE_CONFIG_DIR) log(`accounts: CLAUDE_CONFIG_DIR is set in this shell (${env.CLAUDE_CONFIG_DIR}) — each session gets its account's folder instead`);
+  return accounts;
+}
+
+export interface AccountPicker {
+  /** The accounts whose folder still exists: eligible ones in pick order, then the others by when they become
+   *  eligible (soonest first). A folder gone since the last pick is skipped with one line (again if it comes back
+   *  and goes again). */
+  order(): Account[];
+  /** The account a new session runs on: `prefer` when it is still eligible (the budget gate's fit), else the first of
+   *  order(); undefined when no account folder is left. */
+  pick(prefer?: string): Account | undefined;
+}
+
+export function accountPicker(accounts: Account[], pauseAt: number, log: (line: string) => void,
+  o: { exists?: (p: string) => boolean; state?: (a: Account) => AccountState; now?: () => number } = {}): AccountPicker {
+  const exists = o.exists ?? existsSync, state = o.state ?? ((a: Account) => readAccountState(a.configDir)), now = o.now ?? Date.now;
+  const gone = new Set<string>();
+  const usable = () => accounts.filter((a) => {
+    const ok = exists(accountDir(a));
+    if (ok) gone.delete(a.name);
+    else if (!gone.has(a.name)) { gone.add(a.name); log(`account ${a.name} skipped: its folder ${accountDir(a)} no longer exists`); }
+    return ok;
+  });
+  const ranked = () => {
+    const list = usable(), t = now();
+    const states = new Map(list.map((a) => [a.name, state(a)]));
+    const { eligible } = pickAccounts(list, (a) => states.get(a.name), pauseAt, t);
+    const rest = list.filter((a) => !eligible.includes(a))
+      .map((a, i) => ({ a, i, until: blockedUntil(states.get(a.name), pauseAt, t) ?? 0 }))
+      .sort((x, y) => x.until - y.until || x.i - y.i).map((r) => r.a);
+    return { eligible, all: [...eligible, ...rest] };
+  };
+  return {
+    order: () => ranked().all,
+    pick: (prefer) => {
+      const r = ranked();
+      return (prefer ? r.eligible.find((a) => a.name === prefer) : undefined) ?? r.all[0];
+    },
+  };
 }

@@ -12,6 +12,7 @@ export interface Reading {
   window: string; // five_hour, seven_day, ...
   utilization: number; // 0..1
   resetsAt: number; // unix seconds
+  account?: string; // the Claude account it is a reading of (#491); absent without accounts
 }
 
 export function readingsFile(stateDir: string): string {
@@ -19,32 +20,37 @@ export function readingsFile(stateDir: string): string {
 }
 
 const isReading = (x: any): x is Reading => !!x && typeof x === 'object' && typeof x.ts === 'string' && typeof x.window === 'string'
-  && typeof x.utilization === 'number' && typeof x.resetsAt === 'number';
+  && typeof x.utilization === 'number' && typeof x.resetsAt === 'number' && (x.account === undefined || typeof x.account === 'string');
 
 /** Every well-formed reading in the file, in order; a missing file is []; bad lines are skipped. */
 export function readReadings(stateDir: string): Reading[] {
   const f = readingsFile(stateDir);
   if (!existsSync(f)) return [];
-  return readFileSync(f, 'utf8').split('\n').filter(Boolean).flatMap((l) => {
+  // any of LF, CRLF and a lone CR ends a line; a BOM is not part of the first one
+  return readFileSync(f, 'utf8').replace(/^\uFEFF/, '').split(/\r\n|\r|\n/).filter((l) => l.trim()).flatMap((l) => {
     try { const x = JSON.parse(l); return isReading(x) ? [x] : []; } catch { return []; }
   });
 }
 
-/** A reading from a parsed rate-limit event, or null when it lacks a numeric utilization, a window type or a numeric resetsAt. */
-export function readingOf(rl: RateLimit, now: Date): Reading | null {
+/** A reading from a parsed rate-limit event, or null when it lacks a numeric utilization, a window type or a numeric
+ *  resetsAt. `account`: the account of the session that reported it (accounts set). */
+export function readingOf(rl: RateLimit, now: Date, account?: string): Reading | null {
   if (typeof rl.utilization !== 'number' || typeof rl.type !== 'string' || !rl.type || typeof rl.resetsAt !== 'number') return null;
-  return { ts: now.toISOString(), window: rl.type, utilization: rl.utilization, resetsAt: rl.resetsAt };
+  return { ts: now.toISOString(), window: rl.type, utilization: rl.utilization, resetsAt: rl.resetsAt, ...(account ? { account } : {}) };
 }
 
 /**
- * Append `r` unless the file's last reading of the same window has the same utilization and resetsAt.
- * Compared against the file every time, so it holds across restarts and concurrent sessions. Returns whether it appended.
+ * Append `r` unless the file's last reading of the same window (and the same account) has the same utilization and
+ * resetsAt. Compared against the file every time, so it holds across restarts and concurrent sessions. Returns whether it appended.
  */
 export function recordReading(stateDir: string, r: Reading): boolean {
-  const last = readReadings(stateDir).findLast((x) => x.window === r.window);
+  const last = readReadings(stateDir).findLast((x) => x.window === r.window && x.account === r.account);
   if (last && last.utilization === r.utilization && last.resetsAt === r.resetsAt) return false;
   mkdirSync(stateDir, { recursive: true });
-  appendFileSync(readingsFile(stateDir), JSON.stringify(r) + '\n');
+  // a file whose last line has no line end (cut short): the new reading starts a line of its own
+  let lead = '';
+  try { const t = readFileSync(readingsFile(stateDir), 'utf8'); if (t && !/[\r\n]$/.test(t)) lead = '\n'; } catch {}
+  appendFileSync(readingsFile(stateDir), lead + JSON.stringify(r) + '\n');
   return true;
 }
 
@@ -148,7 +154,7 @@ export function actionForecast(a: Action, usage: UsageRecord[], c: { audit: bool
 /** A forecast in percent of a window: usd / usdPerPct. */
 export const forecastPct = (usd: number, usdPerPct: number) => usd / usdPerPct;
 
-export interface Block { window: string; needPct: number; usedPct: number; capPct: number; resetsAt: number }
+export interface Block { window: string; needPct: number; usedPct: number; capPct: number; resetsAt: number; account?: string }
 
 /**
  * The first window (in calibration order) that blocks the action, or null. A window blocks when it is calibrated, has a
@@ -169,10 +175,21 @@ export function gateDecision(forecastUsd: number | undefined, calibration: Calib
 /** What the gate decides an action by, read once per loop pass: the readings, the usage records and their calibration. */
 export interface Budget { readings: Reading[]; usage: UsageRecord[]; calibration: Calibration[]; usagePauseAt: number; audit: boolean; now: Date }
 
-/** The budget as of `now`, from `<stateDir>/usage-readings.jsonl` and `usage.jsonl`. */
-export function readBudget(stateDir: string, c: { budgetMinPairs: number; usagePauseAt: number; audit: boolean }, now: Date): Budget {
-  const readings = readReadings(stateDir), usage = readUsage(stateDir);
-  return { readings, usage, calibration: calibrate(readings, usage, c.budgetMinPairs), usagePauseAt: c.usagePauseAt, audit: c.audit, now };
+/**
+ * The budget as of `now`, from `<stateDir>/usage-readings.jsonl` and `usage.jsonl`. With `account` (#491): that
+ * account's readings, calibrated against that account's usage records; the forecast (the role costs) still comes from
+ * every record, as a session costs the same whichever account runs it.
+ */
+export function readBudget(stateDir: string, c: { budgetMinPairs: number; usagePauseAt: number; audit: boolean }, now: Date, account?: string): Budget {
+  return budgetOf(readReadings(stateDir), readUsage(stateDir), c, now, account);
+}
+
+/** readBudget over readings and usage records already read. */
+export function budgetOf(allReadings: Reading[], usage: UsageRecord[], c: { budgetMinPairs: number; usagePauseAt: number; audit: boolean }, now: Date,
+  account?: string): Budget {
+  const readings = account === undefined ? allReadings : allReadings.filter((r) => r.account === account);
+  const mine = account === undefined ? usage : usage.filter((r) => r.account === account);
+  return { readings, usage, calibration: calibrate(readings, mine, c.budgetMinPairs), usagePauseAt: c.usagePauseAt, audit: c.audit, now };
 }
 
 /**
@@ -204,13 +221,36 @@ export function budgetFilter(actions: Action[], b: Budget): { claim: Action[]; s
   return { claim, skipped };
 }
 
+/**
+ * The gate with accounts (#491): each session action is tried on the accounts in order (the picker's order) and
+ * claimed on the first whose budget it fits (`on`: the action → that account's name); skipped only when it fits none,
+ * with the first account's block. Engine steps always pass, on no account.
+ */
+export function budgetFilterAccounts(actions: Action[], budgets: { name: string; budget: Budget }[]):
+  { claim: Action[]; on: Map<Action, string>; skipped: { action: Action; block: Block }[] } {
+  const claim: Action[] = [], on = new Map<Action, string>(), skipped: { action: Action; block: Block }[] = [];
+  for (const a of actions) {
+    if (a.kind === 'close-prd' || a.kind === 'label-ready') { claim.push(a); continue; }
+    let first: Block | null = null, fit: string | undefined;
+    for (const { name, budget } of budgets) {
+      const block = actionBudget(a, budget).block;
+      if (!block) { fit = name; break; }
+      first ??= { ...block, account: name };
+    }
+    if (fit !== undefined || !first) { claim.push(a); if (fit !== undefined) on.set(a, fit); }
+    else skipped.push({ action: a, block: first });
+  }
+  return { claim, on, skipped };
+}
+
 const actionTarget = (a: Action) => ('issue' in a ? a.issue : a.prd);
 
 /** The skip is logged once per action per window reset: the key is the action, the window and that window's resetsAt. */
 export const budgetSkipKey = (a: Action, b: Block) => `${a.kind}#${actionTarget(a)}|${b.window}|${b.resetsAt}`;
 
 export function budgetSkipLine(a: Action, b: Block): string {
-  return `budget: not starting #${actionTarget(a)} ${a.kind} — needs ~${Math.round(b.needPct)}% of ${b.window}, ${Math.round(b.usedPct)}% used, cap ${Math.round(b.capPct)}%`;
+  return `budget: not starting #${actionTarget(a)} ${a.kind} — needs ~${Math.round(b.needPct)}% of ${b.window}, ${Math.round(b.usedPct)}% used, cap ${Math.round(b.capPct)}%`
+    + (b.account ? ` on ${b.account}; it fits no account` : '');
 }
 
 /** The skip lines not logged yet; their keys are added to `logged`. */

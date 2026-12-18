@@ -93,3 +93,42 @@ test('recordReading: creates the state dir', () => {
   assert.equal(recordReading(d, r('five_hour', 0.1)), true);
   assert.equal(readReadings(d).length, 1);
 });
+
+// --- per account (#491) ---
+
+test('readingOf: with an account, the reading names it; without, it has no account key', () => {
+  const rl = ev({ status: 'allowed', utilization: 0.4, resetsAt: 1000, rateLimitType: 'five_hour' });
+  assert.equal(readingOf(rl, now, 'acc1')?.account, 'acc1');
+  assert.ok(!('account' in readingOf(rl, now)!));
+});
+
+test('recordReading: compares per account: the same value read on another account is appended', () => {
+  const d = dir();
+  assert.equal(recordReading(d, { ...r('five_hour', 0.4), account: 'acc1' }), true);
+  assert.equal(recordReading(d, { ...r('five_hour', 0.4), account: 'acc2' }), true);
+  assert.equal(recordReading(d, { ...r('five_hour', 0.4), account: 'acc1' }), false);
+  assert.equal(recordReading(d, r('five_hour', 0.4)), true, 'a reading of no account is its own series');
+  assert.deepEqual(readReadings(d).map((x) => x.account), ['acc1', 'acc2', undefined]);
+});
+
+test('readReadings: a line whose account is not a string is skipped', () => {
+  const d = dir();
+  writeFileSync(readingsFile(d), JSON.stringify({ ...r('five_hour', 0.4), account: 5 }) + '\n' + JSON.stringify({ ...r('five_hour', 0.5), account: 'acc1' }) + '\n');
+  assert.deepEqual(readReadings(d).map((x) => x.utilization), [0.5]);
+});
+
+test('readReadings: LF, CRLF and a lone CR each end a line; a BOM is not part of the first; blank lines skipped', () => {
+  const d = dir();
+  const l = (u: number) => JSON.stringify(r('five_hour', u));
+  for (const body of [l(0.1) + '\n' + l(0.2) + '\n', l(0.1) + '\r\n' + l(0.2) + '\r\n', l(0.1) + '\r' + l(0.2), '\uFEFF' + l(0.1) + '\n\n  \n' + l(0.2)]) {
+    writeFileSync(readingsFile(d), body);
+    assert.deepEqual(readReadings(d).map((x) => x.utilization), [0.1, 0.2], JSON.stringify(body));
+  }
+});
+
+test('recordReading: a file whose last line has no line end gets the new reading on a line of its own', () => {
+  const d = dir();
+  writeFileSync(readingsFile(d), JSON.stringify(r('five_hour', 0.1)));
+  assert.equal(recordReading(d, r('five_hour', 0.2)), true);
+  assert.deepEqual(readReadings(d).map((x) => x.utilization), [0.1, 0.2]);
+});

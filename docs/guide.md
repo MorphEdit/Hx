@@ -551,7 +551,29 @@ them in `.hx/config.json`:
 - The pick order: accounts that are not held and have no usage window at or above `usagePauseAt` (until it
   resets), the least used first (the higher of the 5-hour and 7-day use; no reading counts as 0), ties in list order.
 
-Without `accounts`, nothing changes.
+**How a session's account is chosen.** Before every claude session hx starts (impl, audit, triage, the PRD roles, a
+gate fix, the self-review), it takes the first account of the pick order and runs the session with
+`CLAUDE_CONFIG_DIR` set to that account's folder. A checkpoint turn runs on its session's account. When no account
+is eligible, the one that becomes eligible first is used (holding an account and moving a session to another one
+come later). An account folder deleted while `hx run` runs is skipped from the next pick with one log line; while
+no account folder is left, nothing new is claimed.
+
+With `budgetGate` on, an action's forecast is checked against each account's own readings and calibration (the
+readings and usage records of that account), in pick order: it runs on the first account it fits, and is skipped only
+when it fits none (`budget: not starting #N impl — … on acc1; it fits no account`).
+
+**Where the account shows.**
+- The per-issue log (`run.log`): `[#N] impl session: account acc1` as each session starts (`self-review: account acc1`).
+- `.hx/live.json`: the running session's `account`.
+- `.hx/usage.jsonl`: each turn's `account`. Records without one (older ones, or a run without accounts) belong to no
+  account.
+- Usage readings: a reading a session reports goes to its account's state in `~/.hx/accounts/` and to
+  `.hx/usage-readings.jsonl` with its `account`.
+
+`hx run` logs one line when your shell already has `CLAUDE_CONFIG_DIR` set (each session gets its account's folder
+instead), and one line when `agentCli` is not `claude` (accounts are then ignored).
+
+Without `accounts`, nothing changes: hx adds no `CLAUDE_CONFIG_DIR`, and no account appears in any file or output.
 
 ## Agent CLIs
 
