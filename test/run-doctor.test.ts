@@ -17,9 +17,10 @@ const git = (cwd: string, ...a: string[]) => execFileSync('git', a, { cwd, encod
 
 let n = 0;
 /** One `hx run` on a repo with one ready issue; authStatus goes to the fake gh, config over the defaults. */
-function run(o: { authStatus?: string; config?: object } = {}) {
+function run(o: { authStatus?: string; config?: object; homeDirs?: string[] } = {}) {
   const base = path.join(tmp, `r${++n}`);
   mkdirSync(base);
+  for (const d of o.homeDirs ?? []) mkdirSync(path.join(base, 'home', d), { recursive: true });
   const origin = path.join(base, 'origin.git'), root = path.join(base, 'app');
   git(base, 'init', '-q', '--bare', '-b', 'main', origin);
   git(base, 'clone', '-q', origin, root);
@@ -85,4 +86,31 @@ test('hx run outside an hx project prints the .hx/config.json check with hx init
     HX_GH_BIN: path.join(here, 'fakes', 'gh.mjs'), HX_FAKE_STATE: board, HX_RTDD_BIN: path.join(here, 'fakes', 'rtdd.mjs') } });
   assert.equal(r.status, 1, r.stdout + r.stderr);
   assert.match(r.stdout + r.stderr, /✗ \.hx\/config\.json — missing\n\s+fix: hx init/);
+});
+
+// accounts (#490): validated at hx run's start, before any board read or session
+test('hx run with an invalid accounts list refuses to start, naming the rule: the doctor ✗ and exit 1', E2E, () => {
+  const r = run({ config: { accounts: [{ name: 'acc1', configDir: '~/.claude-acc1' }, { name: 'acc1', configDir: '~/.claude-acc2' }] } });
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /✗ accounts — account names must be unique: "acc1" is listed twice/);
+  assert.equal(r.sessions, 0, r.out);
+  assert.deepEqual(r.closed, []);
+  assert.doesNotMatch(r.out, /hx pool up/);
+});
+
+test('hx run with every account folder missing refuses to start, naming the folders', E2E, () => {
+  const r = run({ config: { accounts: [{ name: 'acc1', configDir: '~/.claude-acc1' }, { name: 'acc2', configDir: '~/.claude-acc2' }] } });
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /no account folder exists: .*[\\/]home[\\/]\.claude-acc1, .*[\\/]home[\\/]\.claude-acc2/);
+  assert.equal(r.sessions, 0, r.out);
+  assert.deepEqual(r.closed, []);
+});
+
+test('hx run with one account folder missing logs one line for it and goes on', E2E, () => {
+  const r = run({ config: { accounts: [{ name: 'acc1', configDir: '~/.claude-acc1' }, { name: 'acc2', configDir: '~/.claude-acc2' }] }, homeDirs: ['.claude-acc2'] });
+  assert.equal(r.code, 0, r.out);
+  assert.equal(r.out.match(/account acc1 skipped: its folder .*\.claude-acc1 does not exist/g)?.length, 1, r.out);
+  assert.doesNotMatch(r.out, /account acc2 skipped/);
+  assert.match(r.out, /hx pool up/);
+  assert.deepEqual(r.closed, [1]);
 });

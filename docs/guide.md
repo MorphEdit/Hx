@@ -529,6 +529,30 @@ hx fleet dashboard [--port N] [--open]   # = hx dashboard --fleet: every repo of
   links to that repo's full dashboard; a repo whose root is gone shows "missing". With no repos the page
   says how to add one. It refreshes every 5 s, is read-only (GET only) and listens on localhost only.
 
+## Several Claude accounts
+
+With two or more Claude logins of your own (each a config folder, e.g. `~/.claude-acc1` and `~/.claude-acc2`), list
+them in `.hx/config.json`:
+
+```json
+"accounts": [{ "name": "acc1", "configDir": "~/.claude-acc1" }, { "name": "acc2", "configDir": "~/.claude-acc2" }],
+"sharedStore": "~/.claude"
+```
+
+- `~` is your home folder (`HX_HOME` when set). Folders are compared case-insensitively on Windows.
+- Names are unique, lower case letters, digits and `-` (`[a-z0-9][a-z0-9-]*`), not starting with `-`. Each
+  `configDir` is a different folder. A `configDir` equal to `sharedStore` is allowed. One account is valid.
+- `hx run` refuses to start when the list breaks a rule, and says which. An account whose folder does not exist is
+  skipped with one log line; when none is left, `hx run` refuses to start and names the folders. It does not
+  check logins or sharing.
+- `hx doctor` shows a required `accounts` check: `✗` with the broken rule, else `✓`.
+- Each account's usage readings and hold are kept for the whole machine in `~/.hx/accounts/` (one file per
+  folder, named by a hash of it), so several repos' runners share them. No credential is ever stored there.
+- The pick order: accounts that are not held and have no usage window at or above `usagePauseAt` (until it
+  resets), the least used first (the higher of the 5-hour and 7-day use; no reading counts as 0), ties in list order.
+
+Without `accounts`, nothing changes.
+
 ## Agent CLIs
 
 Everything hx knows about the agent CLI it drives — the argv of one headless turn, parsing its output
@@ -1298,6 +1322,8 @@ and the dashboard's per-model numbers use it). To spot one:
 | key | default | |
 |---|---|---|
 | `trustedAuthors` | `[]` | accounts besides the gh login whose issues and PRDs hx works on (case-insensitive); anything opened by anyone else is skipped and shown as `untrusted` |
+| `accounts` | unset | several Claude accounts of your own: a list of `{ "name", "configDir" }` (`~` = your home, or `HX_HOME`); unset or `[]` = one account, as before. See [Several Claude accounts](#several-claude-accounts) |
+| `sharedStore` | `~/.claude` | the folder the accounts share their Claude state through; an account whose `configDir` is this folder is allowed (it is the store) |
 | `roleSkills` | `{"impl":["rtdd"],"audit":["rtdd"]}` | role → skills (`SKILL.md` from `<repo>/.claude/skills`, `~/.claude/skills`, `<repo>/.agents/skills`) appended to its prompt, resolved once per `hx run` (logged, and in `live.json`); `{}` = none. rtdd is used only when `.rtdd/config.yaml` is on `origin/<defaultBranch>` and `rtddBin --version` works; its sessions get `prompts/skills/rtdd.md` too, and a path `rtddBin` its directory first on `PATH` |
 | `roleModels` | `{}` | role (`impl`, `audit`, `triage`, `decompose`, `critic`, `revise`, `review`, `security`, `selfreview`, `bar`) → `{ "model", "effort" }` for its sessions; a field left out uses `model` / `effort` (`bar`'s effort defaults to `high`; see [Models per role](#models-per-role)) |
 | `skillMaxChars` | `12000` | a skill whose `SKILL.md` body (front matter and HTML comments stripped) is longer is skipped |
@@ -1410,6 +1436,9 @@ it reads. So Hx only works on text from **trusted accounts**: your `gh` login pl
 - `~/.hx/fleet/hold.json` — the shared usage hold of `hx fleet run` (`{ until, reason, repo }`); every runner copies it
 - `~/.hx/fleet/github-hold.json` — the shared GitHub hold, same shape: written by a runner whose GitHub API budget is
   below `ghReservePct` or that is waiting out a rate limit; every runner claims nothing until its `until`
+- `~/.hx/accounts/<key>.json` — one account's machine-wide state (with `accounts` set): the latest reading per usage window
+  (`utilization`, `resetsAt`, `at`) and its hold (`until`, `reason`), with its resolved `configDir` and last `name`; `<key>` is the
+  first 16 hex of the sha256 of the folder, so two spellings of one folder share a file
 - `~/.hx/repos.json` — every repo `hx init` and `hx run` have seen (root, `owner/name`, last seen), written
   at each `hx init` and each `hx run` start, for the fleet dashboard; `hx fleet forget <path>` removes an entry
   (a file that cannot be parsed is left as it is)

@@ -100,6 +100,9 @@ export interface Config {
   leanWorkers: boolean;
   workerTools: string[];
   trustedAuthors: string[]; // accounts besides the gh login whose issues and PRDs hx works on
+  // several Claude accounts (src/accounts.ts): unset or [] = one account, as before
+  accounts?: { name: string; configDir: string }[];
+  sharedStore: string; // the folder the accounts share their Claude state through (~ = the hx home)
   // role (impl, audit, decompose, review, critic, revise, security, triage, selfreview) → skills appended to its prompt; {} = none
   roleSkills: Record<string, string[]>;
   // role → its own model and/or effort (unset = the top-level model / effort); {} = every role on the defaults
@@ -168,6 +171,7 @@ export const DEFAULTS: Omit<Config, 'repo' | 'defaultBranch' | 'worktreeRoot'> =
   leanWorkers: true,
   workerTools: ['Bash', 'Read', 'Edit', 'Write', 'Glob', 'Grep'],
   trustedAuthors: [],
+  sharedStore: '~/.claude',
   roleSkills: { impl: ['rtdd'], audit: ['rtdd'] },
   roleModels: {},
   skillMaxChars: 12000,
