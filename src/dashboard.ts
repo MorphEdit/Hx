@@ -23,6 +23,7 @@ import { type GateRun, readGate, readGateRuns } from './gate.ts';
 import { parseOutcomes } from './outcomes.ts';
 import { lookupTrusted, readBar, readPlan, runLogFile } from './pool.ts';
 import { diedWithoutRecord, pidAlive, readLive, readPause } from './runstate.ts';
+import { orphanCache } from './orphans.ts';
 import type { Plan } from './state.ts';
 import { testSeries, timeWindow } from './timing.ts';
 import { localDay, readUsage, summarize, totalTokens, type UsageRecord, type UsageRow } from './usage.ts';
@@ -113,7 +114,10 @@ export function testTime(recs: UsageRecord[], gates: GateRun[], now = Date.now()
 }
 
 /** Reads .hx/ only and never calls gh: usage by PRD and the waiting list come from the last board /api/board fetched, null before one. */
-export function dashboardState(p: Project, board: () => BoardSeen, now = Date.now()): object {
+/** The worktree root the left-by-a-dead-runner count looks in; '' (nothing counted) for a config without one. */
+const wtRootOf = (p: Project): string => (p.config.worktreeRoot ? path.resolve(p.root, p.config.worktreeRoot) : '');
+
+export function dashboardState(p: Project, board: () => BoardSeen, now = Date.now(), orphans: () => number = () => 0): object {
   const dir = p.stateDir;
   const live = readLive(dir);
   const running = !!live && pidAlive(live.pid);
@@ -128,6 +132,7 @@ export function dashboardState(p: Project, board: () => BoardSeen, now = Date.no
     testConcurrency: live.testConcurrency ?? null, cpus: os.availableParallelism(), // the Flow legend's HX_TEST_CONCURRENCY and CPU count
   } : { running: false };
   const deadRunner = running ? null : diedWithoutRecord(dir); // the last runner left its run lock and no exit record (#472)
+  const orphanCount = running ? 0 : orphans(); // processes a dead runner left in the worktrees (#494), from the server's cache
   const sessions = running ? live.sessions.map((s) => ({ number: s.number, kind: s.kind, title: s.title, turn: s.turn, tokens: s.tokens,
     since: s.since, elapsedMs: now - Date.parse(s.since) })) : [];
   const g = readGate(dir);
@@ -168,7 +173,7 @@ export function dashboardState(p: Project, board: () => BoardSeen, now = Date.no
     workers: running ? live.workers : p.config.workers, now });
   const timeline = timelineFrom(recs, running ? live.sessions : [], gates, logLines, now);
   const today = localDay(new Date(now).toISOString());
-  return { repo: p.config.repo, waiting, runner, deadRunner, sessions, gate, health, supervised, autoStart, usage,
+  return { repo: p.config.repo, waiting, runner, deadRunner, orphans: orphanCount, sessions, gate, health, supervised, autoStart, usage,
     time: testTime(recs, gates, now), machine, log: tailLines(logFile, LOG_LINES), outcomes,
     timeline, events: eventsFrom(logLines, today, p.config.labels.blocked),
     issues: issueStates({ plan: b.plan, sessions, lines: logLines, timeline, auditRounds: p.config.auditRounds, today, repo: p.config.repo }) };
@@ -193,9 +198,9 @@ function listen(server: Server, port: number): Promise<number> {
 export interface DashboardServer { url: string; port: number; address(): AddressInfo; close(): Promise<void> }
 
 /** `/`, `/api/state` and `/api/board` of one repo's dashboard; false when route is none of them. */
-async function repoRoute(p: Project, board: BoardCache, html: string, route: string, res: ServerResponse): Promise<boolean> {
+async function repoRoute(p: Project, board: BoardCache, html: string, route: string, res: ServerResponse, orphans: () => number = () => 0): Promise<boolean> {
   if (route === '/') { send(res, 200, 'text/html; charset=utf-8', html, { 'Content-Security-Policy': CSP }); return true; }
-  if (route === '/api/state') { json(res, 200, dashboardState(p, board.seen)); return true; }
+  if (route === '/api/state') { json(res, 200, dashboardState(p, board.seen, Date.now(), orphans)); return true; }
   if (route === '/api/board') {
     const b = await board.fetch();
     json(res, 200, { at: new Date(b.at).toISOString(), repo: p.config.repo, prds: b.plan?.prds ?? [], board: b.plan?.board ?? [],
@@ -238,10 +243,12 @@ async function serve(handle: (route: string, res: ServerResponse) => Promise<voi
   };
 }
 
-export async function serveDashboard(p: Project, opts: { port?: number; open?: boolean } = {}): Promise<DashboardServer> {
+export async function serveDashboard(p: Project, opts: { port?: number; open?: boolean; orphans?: () => number } = {}): Promise<DashboardServer> {
   const html = readFileSync(HTML_FILE, 'utf8');
   const board = boardCache(p);
-  return serve(async (route, res) => { if (!(await repoRoute(p, board, html, route, res))) send(res, 404, TEXT, 'not found\n'); }, opts);
+  // the left-by-a-dead-runner count: listed in the background at most every 30 s, never while a poll waits
+  const orphans = opts.orphans ?? orphanCache({ root: wtRootOf(p), stateDir: p.stateDir });
+  return serve(async (route, res) => { if (!(await repoRoute(p, board, html, route, res, orphans))) send(res, 404, TEXT, 'not found\n'); }, opts);
 }
 
 // hx dashboard --fleet: /api/fleet over every known repo, each repo's dashboard under /repo/<k>/, the overview at /.
@@ -313,6 +320,9 @@ export async function serveFleetDashboard(opts: { port?: number; open?: boolean 
   let list: ListedRepo[] = [];
   const caches = new Map<number, BoardCache>(); // one per entry, shared by /api/fleet and /repo/<k>/api/...
   const board = (k: number) => (p: Project) => caches.get(k) ?? caches.set(k, boardCache(p)).get(k)!;
+  const counts = new Map<number, () => number>(); // the left-by-a-dead-runner count of each repo's page, like serveDashboard's
+  const orphans = (k: number, p: Project) => counts.get(k)
+    ?? counts.set(k, orphanCache({ root: wtRootOf(p), stateDir: p.stateDir })).get(k)!;
   const refresh = () => {
     const f = fleetOrEmpty();
     let seen: unknown[] = [];
@@ -341,7 +351,7 @@ export async function serveFleetDashboard(opts: { port?: number; open?: boolean 
     const k = m ? Number(m[1]) : -1;
     const e = k >= 0 && k < list.length ? list[k] : undefined;
     const p = e ? projectAt(e.root) : null;
-    if (!m || !p || !(await repoRoute(p, board(k)(p), html, m[2], res))) send(res, 404, TEXT, 'not found\n');
+    if (!m || !p || !(await repoRoute(p, board(k)(p), html, m[2], res, orphans(k, p)))) send(res, 404, TEXT, 'not found\n');
   }, opts);
 }
 

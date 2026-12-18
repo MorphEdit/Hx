@@ -255,6 +255,10 @@ function renderNow(s) {
     parts.push(el('p', {}, badge('mute', 'not running'), ' ', el('span', { class: 'mute' }, 'no hx run is active')));
     if (dead) parts.push(el('p', {}, badge('bad', 'died without a record'), ' ',
       el('span', {}, 'pid ', el('b', {}, String(dead.pid)), ', last seen ', el('b', {}, dead.lastSeen ? when(dead.lastSeen) : 'never'))));
+    // processes a dead runner left in the worktrees (issue 494); hx run kills them at start
+    const left = Number(s.orphans);
+    if (Number.isInteger(left) && left > 0) parts.push(el('p', {}, badge('bad', 'left running'), ' ',
+      el('span', {}, el('b', {}, String(left)), ' process(es) left by a dead runner — hx run kills them at start')));
   } else {
     const run = r.paused ? badge('warn', 'paused (' + r.paused + ')') : r.draining ? badge('warn', 'draining') : badge('ok', 'running');
     const kv = [el('span', {}, run), el('span', {}, 'pid ', el('b', {}, String(r.pid))), el('span', {}, 'uptime ', el('b', { 'data-since': r.startedAt }, dur(r.uptimeMs))),
