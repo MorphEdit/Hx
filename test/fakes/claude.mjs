@@ -68,9 +68,11 @@
 // recorded, as a turn that started does), then ends that way after processing something (num_turns 1).
 // FAKE_CLAUDE_SPAWNS=<file>: each turn's process appends {sid, account, configDir, start, end} (ms) as it exits;
 // account: the folder's base name, null (and configDir null) without CLAUDE_CONFIG_DIR.
+// FAKE_CLAUDE_WRITE=<rel>=<text> (#498): an implement session's first turn writes <text> to <rel> in its CLAUDE_CONFIG_DIR
+// (as Claude Code rewriting settings.json does), with a modification time a minute ahead so it is the newest copy.
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { appendFileSync, existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { loadJson, locked, saveJson } from './lock.mjs';
 
@@ -181,6 +183,13 @@ process.stdin.on('data', (d) => (prompt += d)).on('end', () => {
     testConcurrency: process.env.HX_TEST_CONCURRENCY ?? null, testedTrees: process.env.HX_TESTED_TREES ?? null, path: process.env.PATH ?? null, configDir,
     model: a.includes('--model') ? a[a.indexOf('--model') + 1] : null, effort: a.includes('--effort') ? a[a.indexOf('--effort') + 1] : null }));
   if (a.includes('--resume') !== st.turns > 1) { process.stderr.write('resume flag mismatch'); process.exit(4); }
+  if (process.env.FAKE_CLAUDE_WRITE && configDir && st.role === 'implement' && st.turns === 1 && !/HX CHECKPOINT/.test(prompt)) {
+    const [rel, ...text] = process.env.FAKE_CLAUDE_WRITE.split('=');
+    const f = path.join(configDir, rel);
+    writeFileSync(f, text.join('='));
+    const t = (Date.now() + 60_000) / 1000;
+    utimesSync(f, t, t);
+  }
   if (answer?.mid) { // cut off mid-session: the session has a transcript to resume
     if (answer.answer === 'rejected') out({ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', resetsAt: Number(answer.resetsAt ?? 4102444800), rateLimitType: 'five_hour' } });
     if (answer.answer === '401') out({ type: 'result', subtype: 'success', is_error: true, api_error_status: 401, num_turns: 1, usage, total_cost_usd: 0,

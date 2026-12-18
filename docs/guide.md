@@ -669,7 +669,7 @@ What is shared (the list lives in one constant, `SHARE_ITEMS` in `src/accounts-s
 |---|---|
 | `projects`, `file-history`, `agents`, `commands`, `output-styles`, `plans`, `hooks` | the whole folder becomes a link to the store's folder (each only when the store or the account has it) |
 | `skills`, `plugins` | shared child by child: each folder inside is linked to the store's, except `synced` and names starting with `.` (`skills/synced` and `plugins/synced` are synced per account by the Claude app and never touched) |
-| `CLAUDE.md`, `settings.json`, `settings.local.json`, the files inside `plugins` | synced files: left as they are for now (a later release keeps them in sync by copying the newest over the others) |
+| `CLAUDE.md`, `settings.json`, `settings.local.json`, the files inside `plugins` (not dot names) | synced files: kept as real files and in sync by copying the newest copy over the others (a file link needs admin rights on Windows, and a hardlink breaks when Claude Code rewrites the file) |
 | `.credentials.json`, `.claude.json` | never touched: never read, printed, moved, linked or synced |
 | everything else (`cache`, `sessions`, `shell-snapshots`, …) | never touched |
 
@@ -695,8 +695,32 @@ How it works:
   folder moves into the store and is linked.
 - **A folder in use** (Windows `EPERM` / `EBUSY`) is skipped and reported, the rest goes on, and the command exits 1:
   run it again to finish.
-- The shared account folders are recorded in `~/.hx/accounts-shared.json`. A second run changes nothing and prints
-  `already shared` for every item.
+- **Synced files**, on every run (the first one included): the plan lists each one under `synced files` as `in sync`
+  or `to sync: <side>'s copy to <sides>`. When the store's and the accounts' copies are identical, nothing changes.
+  When they differ, the newest copy (by modification time) wins and is copied over the others, keeping its
+  modification time; each copy it replaces is first copied to `.hx-share-backup/<time>/` of its side, at the same
+  relative path. A copy that is empty, or a `.json` that does not parse, never wins over a non-empty valid copy: it is
+  reported (`acc2's copy is empty — not used`) and replaced. When no copy is non-empty and valid, the file is left as
+  is. A side without the file gets a copy. A copy that is a link or a folder is left as is and noted.
+- The shared account folders, and the hash of each synced file, are recorded in `~/.hx/accounts-shared.json`. A second
+  run changes nothing and prints `already shared` for every item and `in sync` for every synced file.
+
+#### Keeping the shared state in sync while hx runs
+
+With `accounts` set, `hx run` syncs the accounts recorded as shared in `~/.hx/accounts-shared.json` (never one that
+`hx accounts share` has not run on) when it starts and before each session starts:
+
+- **Synced files:** the copy changed since the recorded hash wins and is copied over the others (Claude Code rewriting
+  `settings.json`, through `/config` for example, reaches the store and the other accounts before the next session).
+  When more than one copy changed, the newest wins and the other changed copies go to `.hx-share-backup/<time>/` of
+  their side first. A changed copy that is empty, or a `.json` that does not parse, never replaces a non-empty valid
+  copy: it is reported once and left until it is fixed. The new hash is recorded.
+- **New skill and plugin folders:** a child of `skills` or `plugins` (not `synced`, not a dot name) that appeared in an
+  account as a real folder moves to the store and is linked; one that appeared in the store is linked into each
+  account. A folder in both the account and the store would need a merge: it is reported once and left for
+  `hx accounts share`.
+- It never blocks a session: an item that fails (a file in use) is logged once, the session starts, and the item is
+  tried again before the next one. It touches only the items listed above. Without `accounts`, nothing runs.
 
 ## Agent CLIs
 

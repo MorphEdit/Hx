@@ -75,6 +75,7 @@ test('SHARE_ITEMS: one constant with the linked, child-by-child, synced and neve
   assert.deepEqual([...SHARE_ITEMS.childByChild], ['skills', 'plugins']);
   assert.deepEqual([...SHARE_ITEMS.childSkip], ['synced']);
   assert.deepEqual([...SHARE_ITEMS.synced], ['CLAUDE.md', 'settings.json', 'settings.local.json']);
+  assert.deepEqual([...SHARE_ITEMS.syncedChildren], ['plugins']);
   assert.deepEqual([...SHARE_ITEMS.neverTouched], ['.credentials.json', '.claude.json']);
   assert.ok(!sharedChild('synced') && !sharedChild('.git') && sharedChild('my-skill'));
 });
@@ -130,7 +131,14 @@ test('share: first share backs up and asks (n changes nothing), --dry-run change
   assert.match(dry.out, /acc2 \(.*\)\n {2}projects +link to the store\n {2}file-history +already shared/);
   assert.match(dry.out, /skills\/s2 +move to the store, then link/);
   assert.match(dry.out, /skills\/s1 +link to the store/);
-  assert.doesNotMatch(dry.out, /synced|\.hidden|installed\.json|config\.json|cache|CLAUDE\.md|credentials|\.claude\.json/);
+  // the folder items never name the synced files, the skipped children or the files never touched (#498: the synced
+  // files are listed in their own block after the accounts)
+  const [folderPart, syncPart = ''] = dry.out.split('synced files (the store and the accounts above):');
+  assert.doesNotMatch(folderPart, /synced|\.hidden|installed\.json|config\.json|cache|CLAUDE\.md|credentials|\.claude\.json/);
+  assert.match(syncPart, /\n {2}CLAUDE\.md +to sync: acc1's copy to store, acc2\n/);
+  assert.match(syncPart, /\n {2}plugins\/config\.json +to sync: acc1's copy to store, acc2\n/);
+  assert.match(syncPart, /\n {2}plugins\/installed\.json +to sync: store's copy to acc1, acc2\n/);
+  assert.doesNotMatch(syncPart, /settings|credentials|\.claude\.json|cache|\.hidden|plugins\/synced|plugins\/pl\d/);
   assert.match(dry.out, /first share of acc1, acc2: a full backup .* would be made first\ndry run: nothing changed/);
   assert.deepEqual({ store: snap(store), acc1: snap(acc1), acc2: snap(acc2) }, before, '--dry-run changes nothing');
   assert.ok(!existsSync(path.join(HOME, '.hx', 'backups')), 'no backup on a dry run');
@@ -171,7 +179,12 @@ test('share: first share backs up and asks (n changes nothing), --dry-run change
   // untouched: synced, dot children, plugin files, everything not listed, the credentials
   assert.ok(!isLink(path.join(acc1, 'skills', 'synced')) && readFileSync(path.join(acc1, 'skills', 'synced', 'y.md'), 'utf8') === 'mine');
   assert.ok(!isLink(path.join(acc1, 'plugins', 'synced')) && !isLink(path.join(acc1, 'skills', '.hidden')));
-  assert.ok(!existsSync(path.join(acc2, 'skills', 'synced')) && !existsSync(path.join(acc2, 'plugins', 'installed.json')));
+  assert.ok(!existsSync(path.join(acc2, 'skills', 'synced')) && !existsSync(path.join(acc2, 'plugins', 'synced')));
+  // the plugin files and CLAUDE.md are synced files (#498): real files, the same everywhere
+  for (const a of [acc1, acc2, store]) for (const [f, body] of [['plugins/installed.json', '{}'], ['plugins/config.json', '{"a":1}'], ['CLAUDE.md', '# mine']]) {
+    assert.ok(!isLink(path.join(a, f)), `${a} ${f} is a real file`);
+    assert.equal(readFileSync(path.join(a, f), 'utf8'), body, `${a} ${f}`);
+  }
   assert.equal(readFileSync(path.join(acc1, 'plugins', 'config.json'), 'utf8'), '{"a":1}');
   assert.ok(existsSync(path.join(acc1, 'cache', 'c.bin')) && !isLink(path.join(acc1, 'cache')) && !existsSync(path.join(store, 'cache')));
   assert.equal(readFileSync(path.join(acc1, 'CLAUDE.md'), 'utf8'), '# mine');
@@ -192,10 +205,14 @@ test('share: first share backs up and asks (n changes nothing), --dry-run change
   assert.deepEqual({ store: snap(store), acc1: snap(acc1), acc2: snap(acc2) }, after, 'the second run changes nothing');
   assert.equal(readFileSync(path.join(HOME, '.hx', 'accounts-shared.json'), 'utf8'), recBefore);
   assert.equal(readdirSync(path.join(HOME, '.hx', 'backups')).length, nBackups, 'no backup on a later run');
-  const items = again.out.split('\n').filter((l) => l.startsWith('  '));
+  const [folderOut, syncOut] = again.out.split('synced files (the store and the accounts above):');
+  const items = folderOut.split('\n').filter((l) => l.startsWith('  '));
   assert.equal(items.length, 14, again.out);
   assert.ok(items.every((l) => /already shared$/.test(l)), again.out);
-  assert.match(again.out, /nothing to change: every item is already shared/);
+  const synced = syncOut.split('\n').filter((l) => l.startsWith('  '));
+  assert.equal(synced.length, 3, again.out);
+  assert.ok(synced.every((l) => /in sync$/.test(l)), again.out);
+  assert.match(again.out, /nothing to change: every item is already shared and every synced file in sync/);
 });
 
 test("share: the owner's layout (junctions to the store already) is detected and skipped, unchanged", E2E, async () => {
