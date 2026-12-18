@@ -1,3 +1,4 @@
+import './tmp.ts'; // first: this file's temp folders are removed when it exits (#484)
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';

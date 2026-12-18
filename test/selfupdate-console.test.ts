@@ -3,6 +3,7 @@
 // EBADF: an uncaught exception, exit 1, no exit.json, no rollback. Here the old runner is a child of the test with its
 // stdout and stderr on pipes: they end once every process holding them has exited, so they end while the new runner
 // still runs only if the new runner did not inherit them.
+import './tmp.ts'; // first: this file's temp folders are removed when it exits (#484)
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';

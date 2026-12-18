@@ -1,5 +1,6 @@
 // bench/crossover.mjs (PRD #439): the size × arm table, the per-arm comparison lines and the crossover line, from
 // hand-written results files in a temp results dir and fixtures of known reference sizes in a temp bench dir.
+import './tmp.ts'; // first: this file's temp folders are removed when it exits (#484)
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';

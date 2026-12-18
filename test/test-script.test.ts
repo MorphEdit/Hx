@@ -1,5 +1,6 @@
 // npm test runs scripts/test.mjs (#349): node --test over the suite or over only the files given, at most
 // HX_TEST_CONCURRENCY test files at once. A fake node (HX_NODE_BIN) records its argv and exits with a chosen code.
+import './tmp.ts'; // first: this file's temp folders are removed when it exits (#484)
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';

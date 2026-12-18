@@ -1,4 +1,5 @@
 // The budget gate (PRD #130 D): which actions a loop pass claims and which it skips, and the skip line logged once per window reset.
+import './tmp.ts'; // first: this file's temp folders are removed when it exits (#484)
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync } from 'node:fs';

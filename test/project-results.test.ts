@@ -1,5 +1,6 @@
 // bench/project-results.mjs: project-benchmark results read as runs and sets, and the shared accessors.
 // Fixture files are written to a temp dir; the repo's bench/results/ is only read.
+import './tmp.ts'; // first: this file's temp folders are removed when it exits (#484)
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';

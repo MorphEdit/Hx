@@ -1,4 +1,5 @@
 // hx runs from node_modules (#208, PRD #183 §A0, §A1, §A3): the Node check first, the type-stripping hook, hx --version.
+import './tmp.ts'; // first: this file's temp folders are removed when it exits (#484)
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { cpSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';

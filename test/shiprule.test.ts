@@ -1,5 +1,6 @@
 // bench/shiprule.mjs: the ship rule over two sets of project-benchmark runs. The pure shipRule is tested on fixture
 // runs; the CLI on fixture files in a temp dir.
+import './tmp.ts'; // first: this file's temp folders are removed when it exits (#484)
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
