@@ -1,4 +1,5 @@
 // Usage-window readings (.hx/usage-readings.jsonl): what becomes a reading, and when one is appended.
+import './tmp.ts'; // first: this file's temp folders are removed when it exits (#484)
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';

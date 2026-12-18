@@ -1,4 +1,5 @@
 // The run log: every log() line also lands in <stateDir>/run.log while `hx run` has set it.
+import './tmp.ts'; // first: this file's temp folders are removed when it exits (#484)
 import { test, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';

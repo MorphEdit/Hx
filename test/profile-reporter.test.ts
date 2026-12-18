@@ -1,5 +1,6 @@
 // npm run test:profile: the reporter writes test-profile.json (file, name, duration per test, slowest first) and
 // prints the 20 slowest. Its pure parts on made-up events, then the real reporter over a small test file.
+import './tmp.ts'; // first: this file's temp folders are removed when it exits (#484)
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';

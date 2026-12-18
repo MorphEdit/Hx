@@ -1430,5 +1430,10 @@ npm test
 The end-to-end test uses real git (a local bare repo as origin) with fake `gh` and `claude`
 (`test/fakes/`).
 
+The tests leave nothing in the temp directory: each test file works in its own `hx-tp-*` temp folder
+(`test/tmp.ts`), removed when the file's process exits, a failed or timed-out test included. A run killed
+outright leaves its folders; `npm test` removes `hx-*` temp folders older than 24 hours before it starts (never a
+newer one: a parallel run may be using it; never `hx-test-compile-cache`), and skips one still in use.
+
 See [docs/design.md](design.md) for how Hx relates to Harness and the roadmap, and
 [CONTRIBUTING.md](../CONTRIBUTING.md) for how changes are made and released.

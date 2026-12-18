@@ -1,6 +1,9 @@
 // Imported first by every end-to-end test file: nothing from a live `hx run` on the same machine (its
 // environment, inherited by the worker that runs these tests) or from the user's git setup reaches them.
 // A hung test fails at E2E.timeout instead of blocking `node --test`.
+// first: every temp folder made below (and by the test file, the code under test and its children) is in this
+// process's private temp folder, removed at exit (#484)
+import { realTmpdir } from './tmp.ts';
 import { afterEach } from 'node:test';
 import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
@@ -40,7 +43,7 @@ process.env.HX_AUTO_WORKERS = '0';
 // the 2 s board re-read after a pass that only closed a PRD or labelled a child: every PRD run ends with one (#354)
 process.env.HX_ENGINE_RETRY_MS = '50';
 process.env.HX_GH_INPROC = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fakes', 'gh.mjs');
-process.env.NODE_COMPILE_CACHE ??= path.join(os.tmpdir(), 'hx-test-compile-cache');
+process.env.NODE_COMPILE_CACHE ??= path.join(realTmpdir, 'hx-test-compile-cache');
 Object.assign(process.env, {
   GIT_CONFIG_GLOBAL: path.join(gitHome, 'config'), GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never',
   GIT_EDITOR: 'true', GIT_PAGER: 'cat',

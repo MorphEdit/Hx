@@ -1,5 +1,6 @@
 // The quality bar's pure round helpers (PRD #254, #256): paths, the A/B mapping, the judge reply, the PRD markers,
 // the gap issue body, and the two bar prompts rendered.
+import './tmp.ts'; // first: this file's temp folders are removed when it exits (#484)
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readdirSync, readFileSync } from 'node:fs';

@@ -1,6 +1,7 @@
 // bench/project-fixtures.mjs (PRD #439): a fixture name resolved to its paths, generator and manifest, the
 // required-file check, the results paths and the reference size; and every project-benchmark script's --fixture:
 // tally by default, an unknown name a usage error listing the fixtures, exit 2.
+import './tmp.ts'; // first: this file's temp folders are removed when it exits (#484)
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';

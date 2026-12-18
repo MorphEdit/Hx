@@ -1,5 +1,6 @@
 // The "Project benchmark" table in docs/benchmark.md: bench/project-table.mjs on in-memory runs and text, and
 // bench/figures.mjs run on a copy in a temp dir, so the repo's docs/benchmark.md and bench/results/ are never touched.
+import './tmp.ts'; // first: this file's temp folders are removed when it exits (#484)
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';

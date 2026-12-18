@@ -1,4 +1,5 @@
 // The filing commands' wake file and closing line: nextLine for every runner/pause fixture, and writeWake.
+import './tmp.ts'; // first: this file's temp folders are removed when it exits (#484)
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';

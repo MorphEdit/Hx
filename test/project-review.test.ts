@@ -1,5 +1,6 @@
 // bench/project-review.mjs: the blind review of two project-benchmark runs. A fake judge (no Claude session) and a
 // fake clone (no gh); the checkouts are fixture git repos in a temp dir.
+import './tmp.ts'; // first: this file's temp folders are removed when it exits (#484)
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';

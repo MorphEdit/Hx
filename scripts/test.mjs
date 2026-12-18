@@ -7,7 +7,10 @@
 // The variable is read here because node refuses `--test-concurrency` in NODE_OPTIONS ("is not allowed in
 // NODE_OPTIONS", exit 9; checked on Node 24).
 // HX_NODE_BIN swaps node (as HX_GIT_BIN swaps git); a .js/.mjs one runs under this node.
+// Before the run, hx-* temp folders older than 24 hours (a killed run's) are removed, never a newer one (#484).
 import { spawnSync } from 'node:child_process';
+import os from 'node:os';
+import { sweepTemp } from './tmpsweep.mjs';
 
 const SUITE = 'test/**/*.test.ts';
 
@@ -18,6 +21,8 @@ function testArgs(args, env) {
   return ['--test', '--disable-warning=ExperimentalWarning', ...(n > 0 && !own ? [`--test-concurrency=${n}`] : []),
     ...args, ...(args.some((a) => !a.startsWith('-')) ? [] : [SUITE])];
 }
+
+sweepTemp(os.tmpdir());
 
 const NODE = process.env.HX_NODE_BIN;
 const argv = testArgs(process.argv.slice(2), process.env.HX_TEST_CONCURRENCY);
