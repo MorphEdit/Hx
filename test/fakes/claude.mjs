@@ -64,6 +64,8 @@
 // then the turn goes on as usual; {"answer":"rejected","resetsAt":N} (or "resetsIn":<seconds from the turn>) ends the turn at its usage limit (as
 // FAKE_CLAUDE_MODE=limit, with that resetsAt); {"answer":"limited"} ends it at its limit with no rate_limit_event (only
 // the result's text says so); {"answer":"401"} ends it with an auth failure (API 401) before anything ran.
+// "mid": true with rejected / limited / 401 (#495): the turn counts as one of its session's (counted, prompt and env
+// recorded, as a turn that started does), then ends that way after processing something (num_turns 1).
 // FAKE_CLAUDE_SPAWNS=<file>: each turn's process appends {sid, account, configDir, start, end} (ms) as it exits;
 // account: the folder's base name, null (and configDir null) without CLAUDE_CONFIG_DIR.
 import { spawn, spawnSync } from 'node:child_process';
@@ -150,17 +152,17 @@ process.stdin.on('data', (d) => (prompt += d)).on('end', () => {
     out({ type: 'result', subtype: 'error_during_execution', is_error: true, result: "You've hit your session limit", num_turns: 1, usage, total_cost_usd: 0 });
     return;
   }
-  if (answer?.answer === 'rejected') {
+  if (answer?.answer === 'rejected' && !answer.mid) {
     const resetsAt = answer.resetsIn !== undefined ? Math.ceil(Date.now() / 1000) + Number(answer.resetsIn) : Number(answer.resetsAt ?? 4102444800);
     out({ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', resetsAt, rateLimitType: answer.window ?? 'five_hour' } });
     out({ type: 'result', subtype: 'error_during_execution', is_error: true, result: "You've hit your session limit", num_turns: 0, usage, total_cost_usd: 0 });
     return;
   }
-  if (answer?.answer === 'limited') {
+  if (answer?.answer === 'limited' && !answer.mid) {
     out({ type: 'result', subtype: 'error_during_execution', is_error: true, result: "You've hit your session limit", num_turns: 0, usage, total_cost_usd: 0 });
     return;
   }
-  if (answer?.answer === '401') {
+  if (answer?.answer === '401' && !answer.mid) {
     out({ type: 'result', subtype: 'success', is_error: true, api_error_status: 401, num_turns: 0, usage, total_cost_usd: 0,
       result: 'Failed to authenticate. API Error: 401 {"type":"error","error":{"type":"authentication_error","message":"Invalid bearer token"}}' });
     return;
@@ -179,6 +181,13 @@ process.stdin.on('data', (d) => (prompt += d)).on('end', () => {
     testConcurrency: process.env.HX_TEST_CONCURRENCY ?? null, testedTrees: process.env.HX_TESTED_TREES ?? null, path: process.env.PATH ?? null, configDir,
     model: a.includes('--model') ? a[a.indexOf('--model') + 1] : null, effort: a.includes('--effort') ? a[a.indexOf('--effort') + 1] : null }));
   if (a.includes('--resume') !== st.turns > 1) { process.stderr.write('resume flag mismatch'); process.exit(4); }
+  if (answer?.mid) { // cut off mid-session: the session has a transcript to resume
+    if (answer.answer === 'rejected') out({ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', resetsAt: Number(answer.resetsAt ?? 4102444800), rateLimitType: 'five_hour' } });
+    if (answer.answer === '401') out({ type: 'result', subtype: 'success', is_error: true, api_error_status: 401, num_turns: 1, usage, total_cost_usd: 0,
+      result: 'Failed to authenticate. API Error: 401 {"type":"error","error":{"type":"authentication_error","message":"Invalid bearer token"}}' });
+    else out({ type: 'result', subtype: 'error_during_execution', is_error: true, result: "You've hit your session limit", num_turns: 1, usage, total_cost_usd: 0 });
+    return;
+  }
   // FAKE_CLAUDE_NEED=<file>: a session's first turn fails unless the worktree setup wrote <file> in this cwd, holding the cwd
   // (a marker an implementer committed and its auditor checked out names another directory)
   const need = process.env.FAKE_CLAUDE_NEED;

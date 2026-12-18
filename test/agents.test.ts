@@ -7,7 +7,7 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { runGoal, runTurn, type RateLimit, type TurnOptions } from '../src/agent.ts';
+import { runGoal, runTurn, type GoalAccount, type RateLimit, type TurnOptions, type TurnResult } from '../src/agent.ts';
 import { agentFor, registerAgent, type AgentCli } from '../src/agents/index.ts';
 import { claude } from '../src/agents/claude.ts';
 import { DEFAULTS, saveConfig, type Config } from '../src/config.ts';
@@ -153,4 +153,122 @@ test('runGoal with resumeSession goes on with that session: every turn, the firs
   const fresh = await goal({});
   assert.notEqual(fresh.res.sessionId, 'earlier-session');
   assert.deepEqual(fresh.args, [['--sid', fresh.res.sessionId, '--new'], ['--sid', fresh.res.sessionId, '--resume']]);
+});
+
+// --- resume on another account (#495): runGoal's switch, driven by a scripted adapter ---
+
+type Call = { sid: string; resume: boolean; prompt: string; dir: string | null };
+/** An adapter whose turns end as `script` says, one entry per turn (default: ok, one turn processed, no promise). */
+const scripted = (script: Partial<TurnResult>[], calls: Call[]): AgentCli => ({
+  ...fake,
+  args: (o) => { calls.push({ sid: o.sessionId, resume: o.resume, prompt: o.prompt, dir: o.env?.CLAUDE_CONFIG_DIR ?? null }); return []; },
+  turn: () => ({ line() {}, finish(res) { Object.assign(res, { ok: true, numTurns: 1 }, script.shift() ?? {}); } }),
+});
+const acc = (name: string): GoalAccount => ({ name, configDir: `/acc/${name}`, env: { CLAUDE_CONFIG_DIR: `/acc/${name}` } });
+const LIMITED: Partial<TurnResult> = { ok: false, numTurns: 1, limited: { resetsAt: 1 }, error: "You've hit your session limit" };
+const AUTH: Partial<TurnResult> = { ok: false, numTurns: 1, fatal: true, authFailed: true, error: 'API Error: 401' };
+const DONE: Partial<TurnResult> = { text: '<promise>DONE</promise>' };
+
+/** One goal on acc1 with `script`; `next` names the accounts nextAccount hands out in order (none left: undefined). */
+async function switching(script: Partial<TurnResult>[], o: { next?: string[]; visible?: boolean; resumeSession?: string; max?: number; noSwitch?: boolean } = {}) {
+  const calls: Call[] = [], lines: string[] = [], moved: [string, string][] = [], turns: [number, string, string | undefined][] = [], asked: string[] = [], seen: string[] = [];
+  const next = [...(o.next ?? ['acc2'])];
+  const res = await runGoal({ agent: scripted([...script], calls), bin: path.join(here, 'fakes', 'agent.mjs'), cwd: tmp, model: 'm1', extraArgs: [],
+    timeoutMs: 60_000, prompt: 'FIRST', continuePrompt: 'CONTINUE', promise: 'DONE', maxIterations: o.max ?? 5, env: { ...acc('acc1').env, KEEP: '1' },
+    ...(o.resumeSession ? { resumeSession: o.resumeSession } : {}),
+    ...(o.noSwitch ? {} : {
+      account: acc('acc1'),
+      nextAccount: (cur: GoalAccount) => { asked.push(cur.name); const n = next.shift(); return n ? acc(n) : undefined; },
+      transcriptVisible: (a: GoalAccount, b: GoalAccount) => { seen.push(`${a.name}>${b.name}`); return o.visible ?? true; },
+      onAccount: (to: GoalAccount, sid: string) => moved.push([to.name, sid]),
+      log: (l: string) => lines.push(l),
+    }),
+    onTurn: (i, sid, _t, name) => turns.push([i, sid, name]) });
+  return { res, calls, lines, moved, turns, asked, seen };
+}
+
+test('runGoal (#495): a turn limited mid-session goes on with --resume and the same session id on the next account, the continue prompt, the count going on', E2E, async () => {
+  const g = await switching([{}, LIMITED, DONE]);
+  assert.equal(g.res.stopReason, 'promise');
+  assert.equal(g.res.iterations, 3);
+  const sid = g.calls[0].sid;
+  assert.deepEqual(g.calls.map((c) => [c.sid, c.resume, c.prompt, c.dir]),
+    [[sid, false, 'FIRST', '/acc/acc1'], [sid, true, 'CONTINUE', '/acc/acc1'], [sid, true, 'CONTINUE', '/acc/acc2']]);
+  assert.deepEqual(g.lines, ['acc1 hit its usage limit — resuming the session on acc2']);
+  assert.deepEqual(g.moved, [['acc2', sid]]);
+  assert.deepEqual(g.seen, ['acc1>acc2'], 'the transcript is checked before resuming');
+  assert.deepEqual(g.turns.map((t) => t[2]), ['acc1', 'acc1', 'acc2'], 'each turn names the account it ran on');
+  assert.equal(g.res.sessionId, sid);
+});
+
+test('runGoal (#495): an auth failure mid-session resumes on the next account the same way', E2E, async () => {
+  const g = await switching([AUTH, DONE]);
+  assert.equal(g.res.stopReason, 'promise');
+  const sid = g.calls[0].sid;
+  assert.deepEqual(g.calls.map((c) => [c.sid, c.resume, c.prompt, c.dir]), [[sid, false, 'FIRST', '/acc/acc1'], [sid, true, 'CONTINUE', '/acc/acc2']]);
+  assert.deepEqual(g.lines, ['acc1 login failed — resuming the session on acc2']);
+});
+
+test('runGoal (#495): the first turn of a new session limited (or 401) with nothing processed starts afresh on the next account: new id, --session-id, the first prompt, no visibility check', E2E, async () => {
+  for (const [cut, why] of [[{ ...LIMITED, numTurns: 0 }, 'hit its usage limit'], [{ ...AUTH, numTurns: 0 }, 'login failed']] as const) {
+    const g = await switching([cut, DONE]);
+    assert.equal(g.res.stopReason, 'promise');
+    assert.equal(g.res.iterations, 2);
+    const [a, b] = g.calls;
+    assert.notEqual(a.sid, b.sid, 'a new session id');
+    assert.deepEqual([b.resume, b.prompt, b.dir], [false, 'FIRST', '/acc/acc2']);
+    assert.deepEqual(g.lines, [`acc1 ${why} — starting the session on acc2`]);
+    assert.deepEqual(g.seen, [], 'nothing to see: no visibility check');
+    assert.deepEqual(g.moved, [['acc2', b.sid]]);
+    assert.equal(g.res.sessionId, b.sid, 'the new id is the session\'s from then on');
+    assert.deepEqual(g.turns.map((t) => t[1]), [a.sid, b.sid]);
+  }
+});
+
+test('runGoal (#495): started afresh and cut off again before anything ran: afresh again on the next account', E2E, async () => {
+  const g = await switching([{ ...LIMITED, numTurns: 0 }, { ...LIMITED, numTurns: 0 }, DONE], { next: ['acc2', 'acc3'] });
+  assert.equal(g.res.stopReason, 'promise');
+  assert.equal(new Set(g.calls.map((c) => c.sid)).size, 3);
+  assert.deepEqual(g.calls.map((c) => [c.resume, c.prompt, c.dir]), [[false, 'FIRST', '/acc/acc1'], [false, 'FIRST', '/acc/acc2'], [false, 'FIRST', '/acc/acc3']]);
+  assert.deepEqual(g.asked, ['acc1', 'acc2']);
+});
+
+test('runGoal (#495): a first turn that resumed an earlier session and processed nothing resumes it on the next account with the first prompt, under the visibility check', E2E, async () => {
+  const g = await switching([{ ...LIMITED, numTurns: 0 }, DONE], { resumeSession: 'earlier' });
+  assert.equal(g.res.stopReason, 'promise');
+  assert.deepEqual(g.calls.map((c) => [c.sid, c.resume, c.prompt, c.dir]), [['earlier', true, 'FIRST', '/acc/acc1'], ['earlier', true, 'FIRST', '/acc/acc2']]);
+  assert.deepEqual(g.lines, ['acc1 hit its usage limit — resuming the session on acc2']);
+  assert.deepEqual(g.seen, ['acc1>acc2']);
+  const hidden = await switching([{ ...LIMITED, numTurns: 0 }, DONE], { resumeSession: 'earlier', visible: false });
+  assert.equal(hidden.res.stopReason, 'limited');
+  assert.equal(hidden.calls.length, 1);
+});
+
+test('runGoal (#495): the transcript not visible from the next account: the session stops limited (fatal for a 401), the line says why', E2E, async () => {
+  const g = await switching([LIMITED, DONE], { visible: false });
+  assert.equal(g.res.stopReason, 'limited');
+  assert.equal(g.calls.length, 1);
+  assert.deepEqual(g.moved, []);
+  assert.equal(g.lines.length, 1);
+  assert.match(g.lines[0], /^acc1 hit its usage limit — not resuming the session on acc2: its transcript is not visible from acc2/);
+  const a = await switching([AUTH, DONE], { visible: false });
+  assert.equal(a.res.stopReason, 'fatal');
+  assert.match(a.lines[0], /^acc1 login failed — not resuming the session on acc2: its transcript is not visible from acc2/);
+});
+
+test('runGoal (#495): no eligible account, no turn left, a setup error that is no auth failure, or no switch options: stops as before', E2E, async () => {
+  const none = await switching([LIMITED, DONE], { next: [] });
+  assert.equal(none.res.stopReason, 'limited');
+  assert.deepEqual([none.calls.length, none.lines], [1, []]);
+  const last = await switching([{}, LIMITED, DONE], { max: 2 });
+  assert.equal(last.res.stopReason, 'limited', 'the last iteration hands back instead of failing at max-iterations');
+  assert.deepEqual(last.asked, []);
+  const fatal = await switching([{ ok: false, numTurns: 1, fatal: true, error: 'API Error: 400 unknown model' }, DONE]);
+  assert.equal(fatal.res.stopReason, 'fatal');
+  assert.deepEqual(fatal.asked, []);
+  const off = await switching([LIMITED, DONE], { noSwitch: true });
+  assert.equal(off.res.stopReason, 'limited');
+  assert.equal(off.calls.length, 1);
+  assert.deepEqual(off.turns.map((t) => t[2]), [undefined], 'no account without the options');
+  assert.equal(off.calls[0].dir, '/acc/acc1', 'the env is passed through untouched');
 });

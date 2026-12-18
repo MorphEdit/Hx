@@ -3,7 +3,7 @@
 import { E2E } from './isolate.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -11,7 +11,7 @@ import {
   accountDir, accountsRule, accountsSet, accountsSharedFile, accountsStateDir, accountStateFile, accountUse, backupsDir, blockedUntil,
   expandHome, normPath, pickAccounts, readAccountHold, readAccountState, recordReading, resolvePath, samePath,
   sharedStoreDir, startAccounts, writeAccountHold, writeAccountState, type Account, type AccountState,
-  accountPicker, runAccounts,
+  accountPicker, runAccounts, transcriptVisible,
 } from '../src/accounts.ts';
 import { DEFAULTS } from '../src/config.ts';
 
@@ -359,4 +359,48 @@ test('docs (#492): the guide describes per-account holds, the all-held wait and 
   for (const w of ['Holds per account', 'usage limit reached', '~/.hx/accounts/', 'all accounts at their limit — no new claims until',
     'login failed', 'held until restart', 'accountHolds', 'hold.json', 'github-hold.json'])
     assert.ok(sec.includes(w), w);
+});
+
+// --- resume on another account (#495) ---
+
+test('accountPicker.eligible: the eligible accounts in pick order, none when every one is blocked', E2E, () => {
+  const states: Record<string, AccountState> = { acc1: st491(0.6), acc2: st491(0.1) };
+  const p = accountPicker([B1, B2], 0.9, () => {}, { exists: () => true, state: (a) => states[a.name], now: () => T491 });
+  assert.deepEqual(p.eligible().map((a) => a.name), ['acc2', 'acc1']);
+  states.acc2 = st491(0.1, 0, T491 + 60_000); // held
+  assert.deepEqual(p.eligible().map((a) => a.name), ['acc1']);
+  states.acc1 = st491(0.95); // at usagePauseAt
+  assert.deepEqual(p.eligible(), []);
+  const skipped = accountPicker([B1, B2], 0.9, () => {}, { exists: () => true, state: () => st491(0), now: () => T491, skip: (a) => a.name === 'acc1' });
+  assert.deepEqual(skipped.eligible().map((a) => a.name), ['acc2'], 'an account whose login failed is never eligible');
+});
+
+test('transcriptVisible: both accounts\' projects resolve to one folder (junction or symlink to the store); otherwise not', E2E, () => {
+  const root = path.join(HOME, 'tv495');
+  const store = path.join(root, 'store'), a1 = path.join(root, 'acc1'), a2 = path.join(root, 'acc2'), a3 = path.join(root, 'acc3'), a4 = path.join(root, 'acc4');
+  for (const d of [path.join(store, 'projects'), a1, a2, path.join(a3, 'projects'), a4]) mkdirSync(d, { recursive: true });
+  symlinkSync(path.join(store, 'projects'), path.join(a1, 'projects'), 'junction');
+  symlinkSync(path.join(store, 'projects'), path.join(a2, 'projects'), 'junction');
+  assert.equal(transcriptVisible(a1, a2), true);
+  assert.equal(transcriptVisible(a1, store), true, 'the store itself sees the shared transcripts');
+  assert.equal(transcriptVisible(a1, a3), false, 'a real projects folder of its own');
+  assert.equal(transcriptVisible(a1, a4), false, 'no projects folder');
+  assert.equal(transcriptVisible(a4, a4), false, 'missing on both sides: not visible');
+  assert.equal(transcriptVisible('~/tv495/acc1', '~/tv495/acc2'), true, '~ expands from the hx home');
+  // the resolved paths compare case-insensitively on Windows only
+  const real = (p: string) => p.includes('acc1') ? 'C:\\Store\\projects' : 'c:\\store\\PROJECTS';
+  assert.equal(transcriptVisible(a1, a2, real), process.platform === 'win32');
+  assert.equal(transcriptVisible(a1, a2, () => { throw new Error('EACCES'); }), false, 'unreadable: not visible');
+});
+
+test('docs (#495): the guide describes resume on another account; design.md account choice, holds and resume', E2E, async () => {
+  const { docsText } = await import('./docs-text.ts');
+  const d = docsText();
+  const sec = d.slice(d.indexOf('### Resume on another account'), d.indexOf('## Agent CLIs'));
+  for (const w of ['resuming the session on', 'starting the session on', 'not visible from', '`projects`', 'new session id',
+    'first prompt', 'One account at a time', 'Checkpoint', 'checkpoint skipped', 'handed back'])
+    assert.ok(sec.includes(w), w);
+  const design = readFileSync(path.join(here, '..', 'docs', 'design.md'), 'utf8');
+  const ds = design.slice(design.indexOf('## Several Claude accounts'));
+  for (const w of ['Account choice', 'Holds per account', 'Resume on another account']) assert.ok(ds.includes(w), w);
 });

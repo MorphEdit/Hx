@@ -9,14 +9,14 @@ import type { Issue } from './github.ts';
 import { hhmm, reserveState, type GhBudget } from './ghlimit.ts';
 import { claimable, externalRefs, fenceFindings, isTrusted, issueKey, openQuestions, parseBlockedBy, parseParent, plan, prdKey, PROMISE_RE, refKey, render, TRIAGE_MARKER, triageVerdict, trustedSet, type Action, type Plan } from './state.ts';
 import { addWorktree, auditWorktree, cleanStaleWorktrees, implWorktree, prdWorktree, removeWorktree, repairBrokenRefs, selfReviewWorktree, sweepWorktrees, triageWorktree, type AddedWorktree } from './worktree.ts';
-import { emptyUsage, runGoal, runTurn, type GoalResult, type RateLimit } from './agent.ts';
+import { emptyUsage, runGoal, runTurn, type GoalAccount, type GoalOptions, type GoalResult, type RateLimit, type TurnResult } from './agent.ts';
 import { clearSetupRecord, readSetupRecord, setupLine, setupNote, setupWorktree, writeSetupRecord, type SetupResult } from './setup.ts';
 import { agentFor, type AgentCli } from './agents/index.ts';
 import { clearLive, otherRunner, pidAlive, readLive, readPause, writeLive, type LiveSession, type LiveState } from './runstate.ts';
 import { fmt, readUsage, recordUsage, totalTokens } from './usage.ts';
 import { testMatcher, turnTiming, type TurnTiming } from './timing.ts';
 import { actionBudget, budgetFilter, budgetFilterAccounts, budgetOf, newSkipLines, readBudget, readBudgetWindows, readingOf, readReadings, recordReading, type Budget } from './budget.ts';
-import { accountDir, accountPicker, recordReading as recordAccountReading, runAccounts, startAccounts, writeAccountHold, type Account } from './accounts.ts';
+import { accountDir, accountPicker, recordReading as recordAccountReading, runAccounts, startAccounts, transcriptVisible, writeAccountHold, type Account } from './accounts.ts';
 import { healthPass, renderResult } from './health.ts';
 import { appendGateRun, fmtDuration, gateIssueBody, gateIssueTitle, readGate, readGateRuns, remoteSha, remoteTree, runGate, slowGateWarning, treeOf, writeGate, type GateResult } from './gate.ts';
 import { listProcesses, run as runCmd, type Proc } from './exec.ts';
@@ -234,6 +234,12 @@ interface WorkContext {
   // first; absent or undefined: no accounts, the session's env gets no CLAUDE_CONFIG_DIR
   pickAccount?: (prefer?: string) => Account | undefined;
   account?: (key: string, name: string) => void; // the live session `key` now runs on account `name`
+  // a turn of a session on account `current` was cut off by its limit or login (#495): that account is held, and the
+  // eligible account the session goes on with is returned (undefined: none, the session stops as before)
+  switchAccount?: (current: string, t: TurnResult) => Account | undefined;
+  // the account a checkpoint turn of a session on `current` runs on: `current` while eligible, else the first eligible
+  // one; `skip`: none is eligible, the line to log
+  checkpointAccount?: (current: string) => { account: Account } | { skip: string };
   merged?: (testCommand?: string) => void; // a PR reached the default branch: the CI gate re-tests it
   mainGate?: () => Promise<{ last?: GateResult; fixIssue?: number }>; // the gate's result for the default branch as it is now (gate off: none)
   trusted: Set<string>; // this run's trusted set: only their comments count in hx's own logic; passed to every session as HX_TRUSTED
@@ -905,26 +911,31 @@ A human needs to look: fix the cause, then remove the \`${c.labels.blocked}\` la
   /** A limit's end (ms): its resetsAt (unix seconds) when it is a positive number, else 30 minutes from now. */
   const resetMs = (resetsAt: unknown) => { const n = Number(resetsAt); return resetsAt != null && Number.isFinite(n) && n > 0 ? n * 1000 : Date.now() + 30 * 60_000; };
   const limitedUntil = (r: GoalResult) => r.last?.limited?.resetsAt ? r.last.limited.resetsAt * 1000 : Date.now() + 30 * 60_000;
+  // a limited turn's end, worked out once: the switch (#495) and the session's stop hold its account until the same time
+  const limitEnds = new WeakMap<TurnResult, number>();
+  const limitEnd = (t: TurnResult) => { let u = limitEnds.get(t); if (u === undefined) { u = resetMs(t.limited?.resetsAt); limitEnds.set(t, u); } return u; };
   /** A session stopped at its usage limit: its account is held (accounts set), else the pool as before accounts. */
   const onLimited = (key: string, r: GoalResult) => {
     if (!accounts.length) return holdUntil(limitedUntil(r), 'usage limit reached');
     const a = accountNamed(sessionAccounts.get(key));
-    if (a) holdAccount(a, resetMs(r.last?.limited?.resetsAt), 'usage limit reached');
+    if (a && r.last) holdAccount(a, limitEnd(r.last), 'usage limit reached');
   };
-  /** A session whose account's login failed (accounts set, API 401/403): that account leaves this run, held in memory
-   *  until the runner exits (not in its state file: other runners still use it). True while another account is left;
-   *  false: a fatal stop, as without accounts. */
-  const onLoginFailed = (key: string, r: GoalResult): boolean => {
-    const a = accounts.length && r.last?.authFailed ? accountNamed(sessionAccounts.get(key)) : undefined;
-    if (!a) return false;
+  /** Account `a`'s login failed (API 401/403): it leaves this run, held in memory until the runner exits (not in its
+   *  state file: other runners still use it); logged once. True while another account is left. */
+  const accountLoginFailed = (a: Account, t: TurnResult): boolean => {
     if (!loginFailed.has(a.name)) {
       loginFailed.set(a.name, new Date().toISOString());
       live.accountHolds = [...loginFailed].map(([account, since]) => ({ account, reason: 'login failed', until: 'restart' as const, since })); save();
-      log(`account ${a.name}: login failed — held until the runner restarts (${(r.last?.error ?? '').split(/\r?\n/)[0].slice(0, 160)})`);
+      log(`account ${a.name}: login failed — held until the runner restarts (${(t.error ?? '').split(/\r?\n/)[0].slice(0, 160)})`);
+      if (accounts.every((x) => loginFailed.has(x.name))) log(`accounts: every account's login failed (${accounts.map((x) => x.name).join(', ')})`);
     }
-    const left = accounts.filter((x) => !loginFailed.has(x.name));
-    if (!left.length) log(`accounts: every account's login failed (${accounts.map((x) => x.name).join(', ')})`);
-    return left.length > 0;
+    return accounts.some((x) => !loginFailed.has(x.name));
+  };
+  /** A session whose account's login failed (accounts set): its account is held for the run. True while another
+   *  account is left; false: a fatal stop, as without accounts. */
+  const onLoginFailed = (key: string, r: GoalResult): boolean => {
+    const a = accounts.length && r.last?.authFailed ? accountNamed(sessionAccounts.get(key)) : undefined;
+    return a ? accountLoginFailed(a, r.last!) : false;
   };
   /** Accounts set and none of them eligible (each held or at usagePauseAt): the pool waits until the first becomes
    *  eligible again, logged once per wait (#492). True while it waits. */
@@ -956,6 +967,18 @@ A human needs to look: fix the cause, then remove the \`${c.labels.blocked}\` la
     ...(accounts.length ? {
       pickAccount: (prefer?: string) => picker.pick(prefer),
       account: (key: string, name: string) => { sessionAccounts.set(key, name); const s = live.sessions.find((x) => x.key === key); if (s) { s.account = name; save(); } },
+      switchAccount: (current: string, t: TurnResult) => {
+        const a = accountNamed(current);
+        if (!a) return undefined;
+        if (t.limited) holdAccount(a, limitEnd(t), 'usage limit reached');
+        else if (t.authFailed) accountLoginFailed(a, t);
+        return picker.eligible().find((x) => x.name !== current);
+      },
+      checkpointAccount: (current: string) => {
+        const el = picker.eligible();
+        const a = el.find((x) => x.name === current) ?? el[0];
+        return a ? { account: a } : { skip: `checkpoint skipped: account ${current} is held and no other account is eligible — the worktree keeps the work` };
+      },
     } : {}),
     testEnv: () => testEnv(sessionsNow() + (gateRunning ? 1 : 0)), // the session is in flight already
     merged: (testCommand) => {
@@ -1228,7 +1251,9 @@ async function selfReview(p: Project, ctx: WorkContext, o: { range: string; head
     const turnEvents: unknown[] = []; // this turn's events, for its test time
     const acct = ctx.pickAccount?.(); // its account (#491), as for every session
     if (acct) { ctx.account?.(SELFREVIEW_KEY, acct.name); log(`self-review: account ${acct.name}`); }
+    let cur = acct; // the account the session runs on now: a cut-off turn moves it to another (#495)
     return await runGoal({
+      ...accountSwitch(ctx, agent, acct, (l) => log(`self-review: ${l}`), (to) => { cur = to; ctx.account?.(SELFREVIEW_KEY, to.name); }),
       agent, bin: agent.bin(c), cwd: wt.dir, model: m.model, effort: m.effort, extraArgs: workerArgs(c), timeoutMs: c.turnTimeoutMinutes * 60_000,
       stallMs: c.stallMinutes * 60_000, sweepRoot: c.worktreeRoot,
       prompt: appendSkills(render(readFileSync(path.join(PROMPTS, 'selfreview.md'), 'utf8'), v), skills, PROMPTS),
@@ -1237,19 +1262,35 @@ async function selfReview(p: Project, ctx: WorkContext, o: { range: string; head
       env: rtddEnv({ ...trustedEnv(ctx.trusted), ...sessionTestEnv(ctx, p), ...(acct && agent.accountEnv ? agent.accountEnv(accountDir(acct)) : {}) },
         skills.some((s) => s.name === 'rtdd'), effectiveRtddBin(c)),
       onEvent: (ev) => { appendFileSync(eventLog, JSON.stringify(ev) + '\n'); turnEvents.push(ev); },
-      onRateLimit: (rl) => ctx.rateLimit(rl, acct),
+      onRateLimit: (rl) => ctx.rateLimit(rl, cur),
       onTurn: (i, sessionId, t) => {
         tokens += totalTokens(t.usage);
         ctx.progress(SELFREVIEW_KEY, i, tokens);
         recordUsage(p.stateDir, { ts: new Date().toISOString(), issue: 0, role, sessionId, iteration: i, model: m.model,
           ...(t.actualModel ? { actualModel: t.actualModel } : {}), ok: t.ok, usage: t.usage, costUsd: t.costUsd, durationMs: t.durationMs, numTurns: t.numTurns,
-          ...testTiming(p, turnEvents.splice(0), t.durationMs), workersTarget: ctx.workersTarget(), ...(acct ? { account: acct.name } : {}) });
+          ...testTiming(p, turnEvents.splice(0), t.durationMs), workersTarget: ctx.workersTarget(), ...(cur ? { account: cur.name } : {}) });
         log(`${role} turn ${i}: ${t.ok ? 'ok' : 'error'} · ${fmt(totalTokens(t.usage))} tokens (${fmt(t.usage.output)} out) · ${Math.round(t.durationMs / 1000)}s${t.error ? ` · ${t.error.slice(0, 160)}` : ''}`);
       },
     });
   } finally {
     await removeWorktree(p.root, wt.dir).catch(() => {});
   }
+}
+
+/** The runGoal options that let a session started on `acct` go on with the same Claude session on another account when
+ *  a turn is cut off by its account's limit or login (#495); {} without accounts. `moved`: the session now runs on `to`. */
+function accountSwitch(ctx: WorkContext, agent: AgentCli, acct: Account | undefined, log: (line: string) => void,
+  moved: (to: Account) => void): Partial<GoalOptions> {
+  const accountEnv = agent.accountEnv?.bind(agent);
+  if (!acct || !accountEnv || !ctx.switchAccount) return {};
+  const asGoal = (a: Account): GoalAccount => ({ name: a.name, configDir: accountDir(a), env: accountEnv(accountDir(a)) });
+  const byName = new Map<string, Account>([[acct.name, acct]]);
+  return {
+    account: asGoal(acct),
+    nextAccount: (from, t) => { const a = ctx.switchAccount!(from.name, t); if (a) byName.set(a.name, a); return a && asGoal(a); },
+    onAccount: (to) => moved(byName.get(to.name)!),
+    log,
+  };
 }
 
 /**
@@ -1452,9 +1493,15 @@ async function work(p: Project, a: SessionAction, ctx: WorkContext, prefer?: str
     const turnEvents: unknown[] = []; // this turn's events, for its test time
     // the session's account (#491), picked as it starts: its CLAUDE_CONFIG_DIR, named in live.json, the log and usage
     const acct = account = ctx.pickAccount?.(prefer);
+    let cur = acct; // the account the session runs on now: a cut-off turn moves it to another (#495)
     env = { ...trustedEnv(ctx.trusted), ...sessionTestEnv(ctx, p), ...(acct && agent.accountEnv ? agent.accountEnv(accountDir(acct)) : {}) };
     if (acct) { ctx.account?.(key, acct.name); log(`${role} session: account ${acct.name}`, n); }
     return runGoal({
+      ...accountSwitch(ctx, agent, acct, (l) => log(l, n), (to) => {
+        cur = account = to;
+        env = { ...env, ...agent.accountEnv!(accountDir(to)) };
+        ctx.account?.(key, to.name);
+      }),
       agent, bin: agent.bin(c), cwd, model: m.model, effort: m.effort, extraArgs: workerArgs(c), timeoutMs: c.turnTimeoutMinutes * 60_000,
       stallMs: c.stallMinutes * 60_000, sweepRoot: c.worktreeRoot,
       prompt: appendSkills(renderPrompt(promptFile, v), skills, PROMPTS),
@@ -1462,13 +1509,13 @@ async function work(p: Project, a: SessionAction, ctx: WorkContext, prefer?: str
       promise, altPromise, maxIterations: c.maxIterations, signal: ctx.signal,
       env: rtddEnv(env, skills.some((s) => s.name === 'rtdd'), effectiveRtddBin(c)),
       onEvent: (ev) => { appendFileSync(eventLog, JSON.stringify(ev) + '\n'); turnEvents.push(ev); },
-      onRateLimit: (rl) => ctx.rateLimit(rl, acct),
+      onRateLimit: (rl) => ctx.rateLimit(rl, cur),
       onTurn: (i, sessionId, t) => {
         sessionTokens += totalTokens(t.usage);
         ctx.progress(key, i, sessionTokens);
         recordUsage(p.stateDir, { ts: new Date().toISOString(), issue: n, role, sessionId, iteration: i, model: m.model,
           ...(t.actualModel ? { actualModel: t.actualModel } : {}), ok: t.ok, usage: t.usage, costUsd: t.costUsd, durationMs: t.durationMs, numTurns: t.numTurns,
-          ...testTiming(p, turnEvents.splice(0), t.durationMs), workersTarget: ctx.workersTarget(), ...(acct ? { account: acct.name } : {}) });
+          ...testTiming(p, turnEvents.splice(0), t.durationMs), workersTarget: ctx.workersTarget(), ...(cur ? { account: cur.name } : {}) });
         if (t.actualModel && !mismatched && !modelMatches(m.model, t.actualModel)) {
           mismatched = true; // once per session; the session goes on
           log(`model mismatch: ${role} asked ${m.model}, ran ${t.actualModel}`, n);
@@ -1522,6 +1569,24 @@ async function work(p: Project, a: SessionAction, ctx: WorkContext, prefer?: str
   if (setupMsg === null) return handBack(setupStopped(), 'during the worktree setup');
   if (a.kind === 'impl' || a.kind === 'triage') vars.SETUP_NOTE = setupMsg; // PRD roles get no note
 
+  /** The impl session's checkpoint turn, on the session's current account; when that one is held, on another eligible
+   *  one that sees its transcript (#495); none: skipped and logged, the worktree keeps the work. */
+  const checkpointHere = async (r: GoalResult) => {
+    let on = account, cpEnv = env;
+    if (account && ctx.checkpointAccount) {
+      const pick = ctx.checkpointAccount(account.name);
+      if ('skip' in pick) return log(pick.skip, n);
+      if (pick.account.name !== account.name) {
+        if (!transcriptVisible(accountDir(account), accountDir(pick.account)))
+          return log(`checkpoint skipped: account ${account.name} is held and the session's transcript is not visible from ${pick.account.name} — the worktree keeps the work`, n);
+        log(`checkpoint: account ${account.name} is held — on ${pick.account.name}`, n);
+        on = account = pick.account;
+        cpEnv = env = { ...env, ...agent.accountEnv!(accountDir(on)) };
+        ctx.account?.(key, on.name);
+      }
+    }
+    await checkpoint(p, agent, n, 'impl', r.sessionId, wt.dir, vars, eventLog, cpEnv, ctx.workersTarget, on?.name);
+  };
   const stopped = (r: GoalResult) => r.stopReason === 'aborted' || r.stopReason === 'limited' || r.stopReason === 'fatal';
   const goalFailure = (r: GoalResult) => r.stopReason === 'max-iterations' ? `no completion after ${r.iterations} turns` : `agent error: ${r.last?.error ?? 'unknown'}`;
   /** An implementer goal that failed on a timed-out last turn while #n is still open (#310); a closed #n was shipped. */
@@ -1532,7 +1597,7 @@ async function work(p: Project, a: SessionAction, ctx: WorkContext, prefer?: str
   const saveTimedOut = async (r: GoalResult, summary: string) => {
     const notes = async () => (await gh.commentBodies(c.repo, n, ctx.trusted).catch(() => [] as string[])).filter((b) => b.trimStart().startsWith(HANDOFF_MARKER)).length;
     const before = await notes();
-    await checkpoint(p, agent, n, 'impl', r.sessionId, wt.dir, vars, eventLog, env, ctx.workersTarget, account?.name);
+    await checkpointHere(r);
     const saved = await saveWip(wt.dir, n, c.defaultBranch);
     if (saved.committed) log(`timed out: hx committed the WIP (wip: checkpoint (#${n}))`, n);
     if (saved.error !== undefined) return fail(r, `the impl turn timed out (${goalFailure(r)}); the ${saved.step} of its WIP failed: ${saved.error}`, summary,
@@ -1825,7 +1890,7 @@ async function work(p: Project, a: SessionAction, ctx: WorkContext, prefer?: str
     const r = await goal(a.kind, wt.dir, `${a.kind}.md`, promise, a.kind === 'impl' ? await inlineIssue(c.repo, n, ctx.trusted) : {}, askPromise);
     const summary = `${r.iterations} turn(s), ${fmt(totalTokens(r.usage))} tokens`;
     if (r.promiseSeen === 'alt') return askOwner(r, summary);
-    if (r.stopReason === 'aborted' && a.kind === 'impl' && r.iterations > 0) await checkpoint(p, agent, n, 'impl', r.sessionId, wt.dir, vars, eventLog, env, ctx.workersTarget, account?.name);
+    if (r.stopReason === 'aborted' && a.kind === 'impl' && r.iterations > 0) await checkpointHere(r);
     if (stopped(r)) return handBack(r, summary);
     if (a.kind === 'impl' && await timedOutOpen(r)) return saveTimedOut(r, summary);
     const why = await verify(p, a, n, ctx.trusted, before);
@@ -1866,7 +1931,7 @@ async function work(p: Project, a: SessionAction, ctx: WorkContext, prefer?: str
       r = await goal('impl', wt.dir, 'impl.md', promise, { ...extra, ...(await inlineIssue(c.repo, n, ctx.trusted)) }, askPromise);
       summary = `${fmt(sessionTokens)} tokens so far`;
       if (r.promiseSeen === 'alt') return askOwner(r, summary);
-      if (r.stopReason === 'aborted' && r.iterations > 0) await checkpoint(p, agent, n, 'impl', r.sessionId, wt.dir, vars, eventLog, env, ctx.workersTarget, account?.name);
+      if (r.stopReason === 'aborted' && r.iterations > 0) await checkpointHere(r);
       if (stopped(r)) return handBack(r, summary);
       if (await timedOutOpen(r)) return saveTimedOut(r, summary);
       // the owner's answer left nothing to build: the implementer closed the issue with a comment, no PR

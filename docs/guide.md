@@ -554,7 +554,8 @@ them in `.hx/config.json`:
 
 **How a session's account is chosen.** Before every claude session hx starts (impl, audit, triage, the PRD roles, a
 gate fix, the self-review), it takes the first account of the pick order and runs the session with
-`CLAUDE_CONFIG_DIR` set to that account's folder. A checkpoint turn runs on its session's account. When no account
+`CLAUDE_CONFIG_DIR` set to that account's folder. A checkpoint turn runs on its session's current account (see
+[Resume on another account](#resume-on-another-account)). When no account
 is eligible, nothing new is claimed (see the holds below). An account folder deleted while `hx run` runs is skipped
 from the next pick with one log line; while no account folder is left, nothing new is claimed.
 
@@ -570,8 +571,8 @@ when it fits none (`budget: not starting #N impl — … on acc1; it fits no acc
   `account acc1: usage limit reached — no new sessions on it until 14:05`.
 - The hold is written to the account's state in `~/.hx/accounts/`, so every runner on the machine that lists the same
   folder (under any name) honours it. A hold is never shortened.
-- New sessions go to the accounts with room. The session that hit the limit is handed back as without accounts, and
-  picked up again on another account.
+- New sessions go to the accounts with room. The session that hit the limit goes on on another account (below); when
+  it cannot, it is handed back as without accounts and picked up again on another account.
 - **All accounts held.** When no account is eligible, nothing is claimed: the pool waits until the first account's
   hold or full window ends, and logs once `all accounts at their limit — no new claims until 14:05 (acc2)`
   (`hx status` shows the same wait). Once that account resets, claims start again.
@@ -586,8 +587,34 @@ when it fits none (`budget: not starting #N impl — … on acc1; it fits no acc
 
 Without `accounts`, a usage limit holds the whole pool, a 401 stops it, and a fleet runner shares `hold.json`, as before.
 
+### Resume on another account
+
+A session whose turn is cut off by its account's usage limit, or by a failed login (401 or 403), is not handed back
+while another account is eligible. hx holds the account as above, waits for the turn's process to exit, and goes on:
+- **Mid-session:** the next turn resumes the same Claude session (`--resume`, same session id) on the other account,
+  with the continue prompt. The turn count goes on. Logged:
+  `[#N] acc1 hit its usage limit — resuming the session on acc2` (`acc1 login failed — resuming the session on acc2`).
+- **Only when its transcript is visible there:** both accounts' `projects` folders must resolve to the same folder
+  (as after `hx accounts share`, which links them to the store). Otherwise the session is handed back as before, and
+  the log says `… — not resuming the session on acc2: its transcript is not visible from acc2 …`.
+- **A first turn that never started:** when the cut-off turn was the session's first and Claude processed nothing,
+  there is nothing to resume: the session starts afresh on the other account with a new session id and the first
+  prompt (no transcript needed). Logged: `[#N] acc1 hit its usage limit — starting the session on acc2`. From then
+  on the new id is the session's (`.hx/usage.jsonl`). A first turn that resumed earlier work and processed nothing
+  resumes that work on the other account with the first prompt, under the transcript rule above.
+- **No eligible account,** or the cut-off turn was the session's last (`maxIterations`): handed back as before.
+- **One account at a time:** a session's account changes only after its turn's process has exited, so a session never
+  runs under two accounts at once. `.hx/live.json` shows the account the session runs on now.
+- **Checkpoint** (on `hx pause --now`, Ctrl+C or a timed-out turn): on the session's current account; when that account
+  is held, on another eligible account that sees the transcript (`checkpoint: account acc1 is held — on acc2`); when
+  there is none, the checkpoint is skipped and logged (`checkpoint skipped: account acc1 is held and no other account
+  is eligible — the worktree keeps the work`), and the work stays in the kept worktree.
+
+The self-review session moves the same way. Without `accounts`, nothing of this applies.
+
 **Where the account shows.**
-- The per-issue log (`run.log`): `[#N] impl session: account acc1` as each session starts (`self-review: account acc1`).
+- The per-issue log (`run.log`): `[#N] impl session: account acc1` as each session starts (`self-review: account acc1`),
+  and a `resuming the session on` / `starting the session on` line when it moves to another account.
 - `.hx/live.json`: the running session's `account`.
 - `.hx/usage.jsonl`: each turn's `account`. Records without one (older ones, or a run without accounts) belong to no
   account.
@@ -723,7 +750,8 @@ that unpushed work may be lost (`git fsck --lost-found`). Packed refs and `hx/ga
 **Usage limits:** Hx reads Claude's usage-window events. Once a window is `usagePauseAt` full (90% by
 default), it claims nothing new until the window resets; running sessions carry on. If a session hits
 the limit anyway, its issue is handed back and picked up again after the reset. With `accounts` set, only that
-account is held and claims go on with the others (see [Several Claude accounts](#several-claude-accounts)).
+account is held, claims go on with the others, and the session itself goes on on another account (see
+[Resume on another account](#resume-on-another-account)).
 
 **GitHub budget reserve:** Hx reads the GitHub API budget (`gh api rate_limit`, which costs nothing).
 While the `core` or `graphql` bucket has less than `ghReservePct` of its limit left (20% by default), it
