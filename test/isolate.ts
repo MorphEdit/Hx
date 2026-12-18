@@ -40,6 +40,9 @@ Object.assign(process.env, FAKE_SCHTASKS);
 // autoWorkers off in every hx run a test starts, in-process and in child hx processes: the machine's real load never
 // changes a test's claims (a test of auto-scaling deletes it and injects its own load reader)
 process.env.HX_AUTO_WORKERS = '0';
+// no Windows Job Object in an hx run a test starts (#493): the in-process pools would put the test process itself in a
+// kill-on-close job, each a PowerShell start; the job's own tests inject the setup or run it in a child
+process.env.HX_JOB_OBJECT = '0';
 // the 2 s board re-read after a pass that only closed a PRD or labelled a child: every PRD run ends with one (#354)
 process.env.HX_ENGINE_RETRY_MS = '50';
 process.env.HX_GH_INPROC = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fakes', 'gh.mjs');

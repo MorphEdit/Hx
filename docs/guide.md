@@ -580,6 +580,12 @@ before each health pass, the same sweep runs for every directory under `worktree
 per directory: `health: killed N leftover process(es) in i285`. Nothing outside `worktreeRoot` is touched, nor the
 runner or its parents.
 
+**When the runner dies (Windows):** at start `hx run` puts itself in a Windows Job Object that kills on close, so the
+sessions, test runs and every process they start end with the runner, however it ends: the console closed,
+`taskkill /F` without `/T`, a crash. The run log says `job object: on — every process this runner starts ends with it`.
+It is optional: on another OS, or when its PowerShell helper fails or does not answer within 20 s, the run log gets one
+`job object: unavailable — <reason>` line and the run goes on as before (`HX_JOB_OBJECT=0` turns it off).
+
 **Self-update:** with `selfUpdate: true` (off by default; `hx init` asks when hx runs from a git checkout), `hx run --watch`
 keeps its own hx install up to date. At most every `selfUpdateMinutes` (default 15), and only while no session runs,
 nothing is claimed and `.hx/pause` is absent, it checks for newer code:
@@ -598,7 +604,10 @@ on, and that sha (or tag) is never tried again, while a newer one is. No issue i
 `self-update: 3f2a1c0..9b8e7d6 (4 files)`, then `self-update: restarted — pid 4242 took over` or
 `self-update: rolled back to 3f2a1c0 (exited with code 1 before it was ready)`, and `hx status` shows the last one
 (`update   2h ago — self-update: restarted — pid 4242 took over`). The new runner is detached from the terminal:
-Ctrl+C there no longer reaches it, so stop it with `hx pause`. It has no console either, and does not depend on the old
+Ctrl+C there no longer reaches it, so stop it with `hx pause`. With the job object on (Windows), the old runner does not
+exit but stays in the terminal, idle, holding the job the new runner runs in, until the runner after it stops: Ctrl+C
+there then asks that runner to checkpoint and stop (a `hx pause --now`, removed once it has), and closing that terminal
+ends it and everything it started. It has no console either, and does not depend on the old
 runner's: its log lines go to `.hx/run.log` only, and its stdout and stderr (Node's warnings, a crash's trace) to
 `.hx/runner.out` (moved to `runner.out.1` at the next restart once past 1 MiB). It is off under `hx fleet run`.
 
