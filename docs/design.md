@@ -521,6 +521,16 @@ the claude sessions, their test runs and their node / git children running, spen
   the job stays after the handover, idle and holding it, while the runners after it live (it follows each handover as
   `hx supervise` does), then exits with the code a supervisor expects. The later runners adopt the job
   (`HX_SELFUPDATE_JOB`) instead of making their own, so only the first one waits.
+- **A startup sweep, every OS (#494).** What the job does not cover (another OS, a job that could not be made, a
+  runner from before it) is swept at the next start. Before `live.json` is its own and before it claims anything,
+  `hx run` checks whether a runner is alive for the repo (`live.json` names a live pid that is not its own); when none
+  is, every process whose command line names a path strictly inside `worktreeRoot` (killByPath's match) is a dead
+  runner's, and its tree is killed: one `startup sweep: killed N process(es) left by a dead runner` line, then one per
+  process with its pid, name and the first 80 characters of its command line. Never the runner or its ancestors,
+  another repo's worktree root or a path outside it; a self-update's runner skips it (the old one is alive). The pure
+  part (`orphansOf` in `src/orphans.ts`) takes the process list, so tests pass a fake. `hx status` and the dashboard
+  count the same processes (`N process(es) left by a dead runner`) when no runner is up; a listing that fails shows
+  nothing, and the dashboard lists in the background at most every 30 s, never while a poll waits.
 
 ## Quality bar (PRD #254)
 

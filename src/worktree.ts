@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, unlinkSync } from 'node:fs';
 import path from 'node:path';
-import { killByPath, listProcesses, run, runOk } from './exec.ts';
+import { killByPath, listProcesses, run, runOk, type Proc } from './exec.ts';
 
 const GIT = process.env.HX_GIT_BIN || 'git';
 
@@ -133,12 +133,12 @@ export function cleanStaleWorktrees(checkout: string, root: string, owned: Itera
  * directories still in use. Returns each directory with something killed and how many; nothing is listed when
  * there is no directory to sweep.
  */
-export async function sweepWorktrees(root: string, skip: Iterable<string> = []): Promise<{ name: string; killed: number }[]> {
+export async function sweepWorktrees(root: string, skip: Iterable<string> = [], listed?: Proc[]): Promise<{ name: string; killed: number }[]> {
   if (!existsSync(root)) return [];
   const busy = new Set(skip);
   const dirs = readdirSync(root, { withFileTypes: true }).filter((e) => e.isDirectory() && !busy.has(e.name)).map((e) => e.name);
   if (!dirs.length) return [];
-  const procs = await listProcesses();
+  const procs = listed ?? await listProcesses();
   const out: { name: string; killed: number }[] = [];
   for (const name of dirs) {
     const killed = await killByPath(path.join(root, name), root, procs);

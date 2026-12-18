@@ -202,7 +202,11 @@ test('hx run start: a process left in a worktree with no live session is killed,
     const { rc, lines } = await run();
     assert.equal(rc, 0, lines.join('\n'));
     assert.ok(await gone(victim), `the leftover ${victim} in ${left} is still running`);
-    assert.equal(lines.filter((l) => /health: killed 1 leftover process\(es\) in i285$/.test(l)).length, 1, lines.join('\n'));
+    // no runner alive (no live.json): the startup sweep (#494) kills it first, one count line and one line for it; the
+    // per-worktree sweep after it then finds nothing, so it is not counted twice
+    assert.equal(lines.filter((l) => /startup sweep: killed 1 process\(es\) left by a dead runner$/.test(l)).length, 1, lines.join('\n'));
+    assert.equal(lines.filter((l) => new RegExp(`^\\S+ {3}pid ${victim} node(\\.exe)? — `).test(l)).length, 1, lines.join('\n'));
+    assert.equal(lines.filter((l) => /health: killed \d+ leftover process\(es\)/.test(l)).length, 0, lines.join('\n'));
     assert.ok(alive(bystander), 'a process with the same name outside the worktree root is not touched');
     assert.ok(!existsSync(left), 'the directory, no longer held open, is removed as a leftover');
   } finally { reap(victim); reap(bystander); }

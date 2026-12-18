@@ -188,6 +188,27 @@ test('Now: a runner that died without a record shows its pid and when it was las
   assert.doesNotMatch(now, /uptime|workers/, 'a dead runner has no running block');
 });
 
+test('Now: "N process(es) left by a dead runner" from the state\'s count, none for 0 or a running runner (#494)', E2E, async () => {
+  const d = await serveDashboard(project as any, { port: 0, orphans: () => 3 });
+  servers.push(d);
+  const state = JSON.parse((await get(d.port, '/api/state')).body);
+  const board = JSON.parse((await get(d.port, '/api/board')).body);
+  assert.equal(state.orphans, 3, 'the server passes its count into the state');
+  const p = page(state, board);
+  await p.flush();
+  const now = text(p.ids.get('now-body')!);
+  assert.match(now, /not running/);
+  assert.ok(now.includes('left running 3 process(es) left by a dead runner — hx run kills them at start'), now);
+  for (const n of [0, undefined, -1, 'x', 2.5]) {
+    const q = page({ ...state, orphans: n }, board);
+    await q.flush();
+    assert.doesNotMatch(text(q.ids.get('now-body')!), /left by a dead runner/, String(n));
+  }
+  const up = page({ ...state, orphans: 3, runner: { running: true, pid: 4242, startedAt: new Date().toISOString(), uptimeMs: 1000, workers: 3 } }, board);
+  await up.flush();
+  assert.doesNotMatch(text(up.ids.get('now-body')!), /left by a dead runner/, 'a runner is up');
+});
+
 test('Now: a stopped runner with no dead-runner record shows "not running" and no running block (#472)', E2E, async () => {
   const d = await serveDashboard(project as any, { port: 0 });
   servers.push(d);

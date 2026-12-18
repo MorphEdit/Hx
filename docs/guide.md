@@ -342,7 +342,7 @@ uses your system fonts instead.
   the page refreshes.
 - **More** — the area under the four panels, with the details for when you want to dig in (Now, Board, Machine, Stats):
 - **Now** — the runner ("not running", plus `died without a record` with its pid and last-seen time when the last runner
-  left no exit record, or its pid, uptime, workers, the auto-scaled target line
+  left no exit record and `N process(es) left by a dead runner` when such processes run, or its pid, uptime, workers, the auto-scaled target line
   `workers 2/3 (auto: cpu 88%)` when autoWorkers is on, paused/draining and the rate-limit window), the live sessions (issue, kind, title, turn, tokens, elapsed) and the CI gate (green/red,
   sha, when, the fix issue).
 - **Board** — PRDs with their status and `closed/total done`, and the open issues with their status
@@ -607,6 +607,14 @@ sessions, test runs and every process they start end with the runner, however it
 `taskkill /F` without `/T`, a crash. The run log says `job object: on — every process this runner starts ends with it`.
 It is optional: on another OS, or when its PowerShell helper fails or does not answer within 20 s, the run log gets one
 `job object: unavailable — <reason>` line and the run goes on as before (`HX_JOB_OBJECT=0` turns it off).
+
+**Leftovers of a dead runner (every OS):** when no runner is alive for the repo (no `.hx/live.json`, or one whose pid
+is gone), `hx run` first kills the trees of the processes whose command line names a path inside `worktreeRoot`,
+before it claims anything. The run log says `startup sweep: killed 2 process(es) left by a dead runner`, then one line
+per process: `  pid 9120 node.exe — <the first 80 characters of its command line>`. `hx status` shows them while no
+runner is up: `runner   2 process(es) left by a dead runner — hx run kills them at start`, and the dashboard's Now
+section shows the same line. Nothing is shown when there are none, when a runner is up, or when the process listing
+fails.
 
 **Self-update:** with `selfUpdate: true` (off by default; `hx init` asks when hx runs from a git checkout), `hx run --watch`
 keeps its own hx install up to date. At most every `selfUpdateMinutes` (default 15), and only while no session runs,

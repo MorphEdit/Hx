@@ -5,7 +5,8 @@ import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { DEFAULTS, defaultWorktreeRoot, healthConfigError, effectiveRtddBin, findProjectRoot, formatRoleModels, labelSpecs, loadProject, saveConfig, STATE_DIR, type Config } from './config.ts';
 import * as gh from './github.ts';
-import { resolveCmd, run, runOk } from './exec.ts';
+import { resolveCmd, run, runOk, type Proc } from './exec.ts';
+import { countOrphans, orphansLine } from './orphans.ts';
 import { log, lookupTrusted, printPlan, readBar, readPlan, runLogFile, runPool, setRunLog, trustedEnv } from './pool.ts';
 import { killAllSessions } from './agent.ts';
 import { clearPause, diedWithoutRecord, nextLine, otherRunner, pidAlive, readExitRecord, readLive, readPause, recordExits, setPause, writeWake } from './runstate.ts';
@@ -648,7 +649,8 @@ function waitingLines(questions: Question[]): string[] {
   return [`waiting on you: ${questions.length} question(s)`, ...questions.map((q) => `  #${q.number} ${q.title} — ${q.url}`)];
 }
 
-async function status(p = loadProject(), o: { github?: boolean } = {}): Promise<number> {
+/** `hx status`. `procs`: the process listing behind the left-by-a-dead-runner line (tests pass a fake). */
+export async function status(p = loadProject(), o: { github?: boolean; procs?: () => Promise<Proc[]> } = {}): Promise<number> {
   const c = p.config;
 
   // the board first (only issues and PRDs opened by a trusted account are worked on): what waits on the owner leads
@@ -685,6 +687,9 @@ async function status(p = loadProject(), o: { github?: boolean } = {}): Promise<
   const dead = diedWithoutRecord(p.stateDir), rec = live && !pidAlive(live.pid) ? readExitRecord(p.stateDir, live.pid) : null;
   if (dead) console.log(`runner   died without a record — pid ${dead.pid}, last seen ${dead.lastSeen ? `${new Date(dead.lastSeen).toLocaleString()} (${ago(dead.lastSeen)} ago)` : 'never'}`);
   else if (live && rec) console.log(`runner   last exit ${rec.code} — pid ${live.pid}, ${rec.reason ?? 'no reason recorded'}, ${ago(rec.at)} ago`);
+  // processes a dead runner left in the worktrees (#494): no runner up, a cheap listing; a failed one prints nothing
+  const left = orphansLine(await countOrphans({ root: c.worktreeRoot ? path.resolve(p.root, c.worktreeRoot) : '', stateDir: p.stateDir, list: o.procs }));
+  if (left) console.log(`runner   ${left} — hx run kills them at start`);
   const gate = readGate(p.stateDir).last;
   if (c.gate && gate) console.log(`gate     ${gate.ok ? 'green' : 'RED'} at ${gate.sha.slice(0, 7)} (${gate.command})${gate.ok ? '' : ' — only its fix issue is claimed'}`);
   const health = readHealth(p.stateDir).last; // runner or not; none before the first pass

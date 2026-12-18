@@ -19,7 +19,8 @@ import { actionBudget, budgetFilter, budgetFilterAccounts, budgetOf, newSkipLine
 import { accountDir, accountPicker, recordReading as recordAccountReading, runAccounts, startAccounts, type Account } from './accounts.ts';
 import { healthPass, renderResult } from './health.ts';
 import { appendGateRun, fmtDuration, gateIssueBody, gateIssueTitle, readGate, readGateRuns, remoteSha, remoteTree, runGate, slowGateWarning, treeOf, writeGate, type GateResult } from './gate.ts';
-import { run as runCmd } from './exec.ts';
+import { listProcesses, run as runCmd, type Proc } from './exec.ts';
+import { sweepOrphans } from './orphans.ts';
 import { dueRelease, release, releaseGate } from './release.ts';
 import { acquireSlot, DEFAULT_FLEET_WORKERS, readGithubHold, readHold, releaseSlot, writeGithubHold, writeHold } from './fleet.ts';
 import { checkGit, checkRelease, crashRollback, currentVersion, gateAtOld, handover, hxRoot, installKind, readSelfUpdate, restart, rollbackWatch, selfUpdateConfigError, sessionOutcome, short,
@@ -413,6 +414,14 @@ async function pool(p: Project, o: PoolOptions): Promise<number> {
   // handed over to a new runner: the one that made the job stays, holding it, while the runners after it live
   const handedOver = (pid: number): Promise<number> => jobHandle() !== undefined
     ? holdForSuccessor({ stateDir: p.stateDir, successor: pid, log: (l) => log(l), signal: o.signal }) : Promise.resolve(0);
+  // the startup sweep (#494), before live.json is ours and before anything is claimed: with no runner alive for this
+  // repo, what names a path inside the worktree root was left by a dead one (its console closed, a hard kill) and
+  // holds worktree files open. A self-update's runner skips it: the runner handing over is alive. The listing is
+  // kept for the worktree sweep below when nothing was killed
+  let startProcs: Proc[] | undefined;
+  const orphans = ho ? [] : await sweepOrphans({ root: c.worktreeRoot ? path.resolve(p.root, c.worktreeRoot) : '', stateDir: p.stateDir, log: (l) => log(l),
+    list: async () => (startProcs = await listProcesses()) }).catch(() => []);
+  if (orphans.length || !startProcs?.length) startProcs = undefined; // a failed listing: the worktree sweep tries its own
 
   // skills: resolved once per run (rtdd only when its binary works and .rtdd/ is on origin)
   const skills = await resolveSkills(p.root, c.roleSkills ?? {}, c.skillMaxChars,
@@ -506,15 +515,15 @@ A human needs to look: fix the cause, then remove the \`${c.labels.blocked}\` la
     if (until !== ghWaitLogged) { ghWaitLogged = until; log(`github rate limited — waiting until ${hhmm(until / 1000)}`); }
   });
   // processes left running in a worktree no session uses (#328): one line per directory with something killed
-  const sweepLeftovers = async (skip: string[] = []) => {
-    for (const x of await sweepWorktrees(c.worktreeRoot, skip).catch(() => [])) log(`health: killed ${x.killed} leftover process(es) in ${x.name}`);
+  const sweepLeftovers = async (skip: string[] = [], procs?: Proc[]) => {
+    for (const x of await sweepWorktrees(c.worktreeRoot, skip, procs).catch(() => [])) log(`health: killed ${x.killed} leftover process(es) in ${x.name}`);
   };
   // a crash mid-write can leave an hx branch ref full of NUL bytes: repair it before anything uses the branch
   await repairBrokenRefs(p.root, c.worktreeRoot, (m) => log(m)).catch((e) => log(`could not check branch refs: ${e.message}`));
   await ensureBoardLabels(c);
   await recoverStaleClaims(p);
   // no session runs yet: what a crashed or killed one left running in its worktree goes first (it holds the directory open)
-  await sweepLeftovers();
+  await sweepLeftovers([], startProcs);
   // a removal that failed last run (a file held open on Windows) left its directory behind; no session runs yet
   for (const d of await cleanStaleWorktrees(p.root, c.worktreeRoot).catch(() => [])) log(`removed leftover directory ${d}`);
   // budget-low: the GitHub API budget is below ghReservePct. Before `until` (ms epoch) nothing is claimed, engine steps
