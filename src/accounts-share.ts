@@ -585,6 +585,42 @@ export function planSyncAll(sides: SyncSide[], recorded?: (rel: string) => strin
   return out;
 }
 
+// --- hx accounts unshare (#499) ---
+
+/** An account's link into the store that unshare replaces with a real copy of `source` (the store item it resolves
+ *  to), `bytes` the size of that copy. A link elsewhere (or broken) is `elsewhere`: left and reported. */
+export interface UnshareItem { rel: string; action: 'copy' | 'elsewhere'; source?: string; bytes?: number; note?: string }
+export interface UnsharePlan { account: Account; dir: string; items: UnshareItem[]; skipped?: string }
+
+/** The sibling an item's copy is made in before it replaces the link: a dot name, so share never takes it for a
+ *  skill or a plugin. Left only by a run cut off between removing the link and renaming the copy (the next run
+ *  finishes it). */
+export const unshareTemp = (link: string) => path.join(path.dirname(link), `.${path.basename(link)}.hx-unshare`);
+
+/** Whether real path p is the store or inside it (case-insensitive on Windows). */
+function inStore(p: string, storeReals: string[], platform: string = process.platform): boolean {
+  const norm = (s: string) => { const r = path.resolve(s); return platform === 'win32' ? r.toLowerCase() : r; };
+  const n = norm(p);
+  return storeReals.some((s) => { const r = norm(s); return n === r || n.startsWith(r.endsWith(path.sep) ? r : r + path.sep); });
+}
+
+/** The store folder and what it resolves to; the store's linked items' resolved folders too (a store item that is
+ *  itself a link: share links accounts to the folder it resolves to). */
+function storeRoots(store: string): string[] {
+  const out = [store];
+  try { out.push(realpathSync(store)); } catch {}
+  for (const name of [...SHARE_ITEMS.linked, ...SHARE_ITEMS.childByChild]) {
+    const e = scanEntry(path.join(store, name));
+    if (e.kind === 'link' && e.real) out.push(e.real);
+  }
+  for (const name of SHARE_ITEMS.childByChild) {
+    let kids: string[] = [];
+    try { kids = readdirSync(path.join(store, name)); } catch {}
+    for (const k of kids) { const e = scanEntry(path.join(store, name, k)); if (e.kind === 'link' && e.real) out.push(e.real); }
+  }
+  return out;
+}
+
 /** The synced files' lines of the printed plan. */
 export function syncLines(plans: SyncPlan[]): string[] {
   if (!plans.length) return [];
@@ -659,4 +695,213 @@ export function sharedSyncer(o: SyncerOptions): () => void {
       once('sync', `accounts sync: failed (${e?.code ?? e?.message ?? 'error'}) — the session starts anyway`);
     }
   };
+}
+
+/** The bytes under p, links into the store followed (they are copied as real files), other links not; a folder on the
+ *  current path is not entered twice. */
+function treeBytes(p: string, roots: string[], stack: Set<string> = new Set()): number {
+  let st;
+  try { st = lstatSync(p); } catch { return 0; }
+  if (st.isSymbolicLink()) {
+    let real: string;
+    try { real = realpathSync(p); } catch { return 0; }
+    if (!inStore(real, roots) || stack.has(normPath(real))) return 0;
+    return treeBytes(real, roots, stack);
+  }
+  if (!st.isDirectory()) return st.size;
+  const key = normPath(realpathSync(p));
+  stack.add(key);
+  let n = 0;
+  try { for (const c of readdirSync(p)) n += treeBytes(path.join(p, c), roots, stack); } catch {}
+  stack.delete(key);
+  return n;
+}
+
+/** One account's unshare plan: every link into the store among the linked folders and the children of skills and
+ *  plugins (or a skills / plugins folder that is itself one link). */
+export function planUnshare(account: Account, store: string): UnsharePlan {
+  const dir = accountDir(account);
+  if (!existsSync(dir)) return { account, dir, items: [], skipped: `its folder ${dir} does not exist — skipped` };
+  const real = (p: string) => { try { return realpathSync(p); } catch { return p; } };
+  if (samePath(dir, store) || samePath(real(dir), real(store))) return { account, dir, items: [], skipped: 'it is the shared store — skipped' };
+  const roots = storeRoots(store);
+  const items: UnshareItem[] = [];
+  const look = (rel: string) => {
+    const e = scanEntry(path.join(dir, rel));
+    if (e.kind !== 'link') return e;
+    if (e.real && e.isDir && inStore(e.real, roots)) items.push({ rel, action: 'copy', source: e.real, bytes: treeBytes(e.real, roots) });
+    else items.push({ rel, action: 'elsewhere', note: e.real ?? `${e.target} (broken)` });
+    return e;
+  };
+  for (const name of SHARE_ITEMS.linked) look(name);
+  for (const name of SHARE_ITEMS.childByChild) {
+    const e = look(name);
+    if (e.kind !== 'dir') continue;
+    let kids: string[] = [];
+    try { kids = readdirSync(path.join(dir, name)).filter(sharedChild).sort(); } catch {}
+    for (const k of kids) look(`${name}/${k}`);
+  }
+  return { account, dir, items };
+}
+
+/** A size in words: 0 B, 512 B, 1.5 KB, 12.3 MB, 2.0 GB. */
+export function sizeText(n: number): string {
+  if (n < 1024) return `${n} B`;
+  const u = ['KB', 'MB', 'GB', 'TB'];
+  let v = n / 1024, i = 0;
+  while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+  return `${v.toFixed(1)} ${u[i]}`;
+}
+
+/** The unshare plan as printed: one block per account, a link per line with the size of its copy. */
+export function unshareLines(plans: UnsharePlan[]): string[] {
+  const out: string[] = [];
+  for (const p of plans) {
+    const copies = p.items.filter((i) => i.action === 'copy');
+    const total = copies.reduce((s, i) => s + (i.bytes ?? 0), 0);
+    out.push(`${p.account.name} (${p.dir})${p.skipped ? `: ${p.skipped}` : copies.length ? `: ${sizeText(total)} to copy` : ': no link into the store'}`);
+    const w = Math.max(0, ...p.items.map((i) => i.rel.length));
+    for (const i of p.items)
+      out.push(`  ${i.rel.padEnd(w)}  ${i.action === 'copy' ? `replace the link with a copy of ${i.source} (${sizeText(i.bytes ?? 0)})` : `linked elsewhere: ${i.note} — left as is`}`);
+  }
+  return out;
+}
+
+/** The fs calls unshare makes on the account side, swappable in tests (an EBUSY on one item). `removeLink` removes
+ *  the link itself — never what is behind it. */
+export interface UnshareOps {
+  removeLink(link: string): void;
+  rename(from: string, to: string): void;
+}
+
+/** Remove a symlink or a junction, never recursing through it: unlink, and rmdir for a Windows directory link that
+ *  unlink refuses. Throws when p is not a link. */
+export function removeLink(p: string): void {
+  if (!lstatSync(p).isSymbolicLink()) throw Object.assign(new Error(`${p} is not a link`), { code: 'ENOTLINK' });
+  try { unlinkSync(p); }
+  catch (e: any) {
+    if (process.platform !== 'win32' || (e?.code !== 'EPERM' && e?.code !== 'EISDIR')) throw e;
+    rmdirSync(p);
+  }
+}
+export const defaultUnshareOps = (): UnshareOps => ({ removeLink, rename: (a, b) => renameSync(a, b) });
+
+/** A real copy of src at dst: files byte for byte (modification time kept), links into the store followed and copied
+ *  as real folders and files, other links copied as links. A link back to a folder being copied is a loop: copied as
+ *  the link it is. */
+export function copyReal(src: string, dst: string, roots: string[], platform: string = process.platform, stack: Set<string> = new Set()): void {
+  const st = lstatSync(src);
+  if (st.isSymbolicLink()) {
+    let real: string | undefined;
+    try { real = realpathSync(src); } catch {}
+    if (real && inStore(real, roots, platform) && !stack.has(normPath(real))) return copyReal(real, dst, roots, platform, stack);
+    const target = readlinkSync(src);
+    let dir = true;
+    try { dir = statSync(src).isDirectory(); } catch {}
+    symlinkSync(target, dst, platform === 'win32' ? (dir ? 'junction' : 'file') : undefined);
+  } else if (st.isDirectory()) {
+    const key = normPath(realpathSync(src));
+    stack.add(key);
+    mkdirSync(dst, { recursive: true });
+    for (const n of readdirSync(src)) copyReal(path.join(src, n), path.join(dst, n), roots, platform, stack);
+    stack.delete(key);
+    try { utimesSync(dst, st.atime, st.mtime); } catch {}
+  } else {
+    copyFileSync(src, dst);
+    try { utimesSync(dst, st.atime, st.mtime); } catch {}
+  }
+}
+
+/** Replace one link with a real copy: the copy is made beside it first, then the link removed, then the copy renamed
+ *  into its place. A failure before the link is removed removes the copy and leaves the link. */
+function unshareItem(ops: UnshareOps, dir: string, i: UnshareItem, roots: string[]): string {
+  const link = path.join(dir, i.rel), tmp = unshareTemp(link);
+  if (existsSync(tmp) || isLinkAt(tmp)) rmSync(tmp, { recursive: true, force: true }); // an earlier run's partial copy
+  try { copyReal(i.source!, tmp, roots); }
+  catch (e) { try { rmSync(tmp, { recursive: true, force: true }); } catch {} throw e; }
+  try { ops.removeLink(link); }
+  catch (e) { try { rmSync(tmp, { recursive: true, force: true }); } catch {} throw e; }
+  ops.rename(tmp, link);
+  return `copied (${sizeText(i.bytes ?? 0)}), the link replaced`;
+}
+
+const isLinkAt = (p: string) => { try { return lstatSync(p).isSymbolicLink(); } catch { return false; } };
+
+/** Copies a cut-off run left: a temp copy whose item is gone (the link was removed, the rename not done) is renamed
+ *  into place. The line for each. */
+function finishLeftovers(ops: UnshareOps, dir: string, log: (l: string) => void, name: string): number {
+  let failed = 0;
+  const parents = [dir, ...SHARE_ITEMS.childByChild.map((c) => path.join(dir, c))];
+  for (const parent of parents) {
+    let names: string[] = [];
+    try { names = readdirSync(parent); } catch { continue; }
+    for (const n of names) {
+      const m = /^\.(.+)\.hx-unshare$/.exec(n);
+      if (!m) continue;
+      const item = path.join(parent, m[1]);
+      if (lstatExists(item)) continue; // the link is still there: the item is redone, its stale copy removed then
+      const rel = path.relative(dir, item).split(path.sep).join('/');
+      try { ops.rename(path.join(parent, n), item); log(`${name} ${rel}: the copy left by an earlier run put in place`); }
+      catch (e: any) { failed++; log(`${name} ${rel}: skipped (${e?.code ?? 'error'}${e?.code === 'EPERM' || e?.code === 'EBUSY' ? ': in use' : ''}) — run hx accounts unshare again to finish it`); }
+    }
+  }
+  return failed;
+}
+const lstatExists = (p: string) => { try { lstatSync(p); return true; } catch { return false; } };
+
+export interface UnshareOptions {
+  accounts: Account[];
+  store: string;
+  yes?: boolean;
+  ask: (question: string) => Promise<boolean>;
+  log: (line: string) => void;
+  ops?: UnshareOps;
+}
+
+/** The unshare after the runner check: plan, question, copies, record. 0 when done (or nothing to do, or declined),
+ *  1 when an item could not be done (rerun to finish). The store is only read. */
+export async function unshareAccounts(o: UnshareOptions): Promise<number> {
+  const ops = o.ops ?? defaultUnshareOps();
+  const plans = o.accounts.map((a) => planUnshare(a, o.store));
+  o.log(`shared store: ${o.store}`);
+  for (const l of unshareLines(plans)) o.log(l);
+  const todo = plans.filter((p) => !p.skipped);
+  const shared = readShared();
+  const recorded = todo.filter((p) => isShared(shared, p.dir));
+  const leftovers = todo.some((p) => hasLeftover(p.dir));
+  const copies = todo.some((p) => p.items.some((i) => i.action === 'copy'));
+  if (!copies && !recorded.length && !leftovers) { o.log('nothing to change: no account has a link into the store'); return 0; }
+  if (copies && !o.yes && !(await o.ask('Replace these links with real copies as planned above? [y/N] '))) { o.log('not unshared: nothing changed'); return 0; }
+  const roots = storeRoots(o.store);
+  const failedDirs = new Set<string>();
+  let failed = 0;
+  for (const p of todo) {
+    const f = finishLeftovers(ops, p.dir, o.log, p.account.name);
+    if (f) { failed += f; failedDirs.add(p.dir); }
+    for (const i of planUnshare(p.account, o.store).items) {
+      if (i.action !== 'copy') continue;
+      try { o.log(`${p.account.name} ${i.rel}: ${unshareItem(ops, p.dir, i, roots)}`); }
+      catch (e: any) {
+        failed++; failedDirs.add(p.dir);
+        o.log(`${p.account.name} ${i.rel}: skipped (${e?.code ?? 'error'}${e?.code === 'EPERM' || e?.code === 'EBUSY' ? ': in use' : ''}) — run hx accounts unshare again to finish it`);
+      }
+    }
+  }
+  const drop = recorded.filter((p) => !failedDirs.has(p.dir));
+  if (drop.length) {
+    writeShared({ ...shared, accounts: shared.accounts.filter((r) => !drop.some((p) => samePath(r.configDir, p.dir))) });
+    o.log(`no longer recorded as shared: ${drop.map((p) => p.account.name).join(', ')}`);
+  }
+  o.log(failed ? `${failed} item${failed === 1 ? '' : 's'} not done — run hx accounts unshare again` : 'done');
+  return failed ? 1 : 0;
+}
+
+/** Whether a cut-off run left a copy whose item is gone. */
+function hasLeftover(dir: string): boolean {
+  for (const parent of [dir, ...SHARE_ITEMS.childByChild.map((c) => path.join(dir, c))]) {
+    let names: string[] = [];
+    try { names = readdirSync(parent); } catch { continue; }
+    for (const n of names) { const m = /^\.(.+)\.hx-unshare$/.exec(n); if (m && !lstatExists(path.join(parent, m[1]))) return true; }
+  }
+  return false;
 }

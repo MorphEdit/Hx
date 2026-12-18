@@ -145,6 +145,7 @@ hx status               # first `waiting on you: N question(s)` (each open needs
                         # with `accounts` set, one `accounts` row per account (see Several Claude accounts)
 hx accounts             # each Claude account: 5 h / 7 d usage and resets, held or not, its sessions
 hx accounts share       # link the accounts' Claude folders to the shared store (backup and question first)
+hx accounts unshare     # give each account real folders back: every link into the store replaced by a full copy
 hx run --dry-run        # the board and what would run next, without changing anything
 hx run                  # work the board until nothing is left, then exit
 hx run --watch          # keep running and pick up new or unblocked work
@@ -721,6 +722,24 @@ With `accounts` set, `hx run` syncs the accounts recorded as shared in `~/.hx/ac
   `hx accounts share`.
 - It never blocks a session: an item that fails (a file in use) is logged once, the session starts, and the item is
   tried again before the next one. It touches only the items listed above. Without `accounts`, nothing runs.
+
+### Undoing the share (`hx accounts unshare`)
+
+`hx accounts unshare [--yes]` gives each account a real folder back with all its data:
+- **Refused while a runner is up**, exactly as `hx accounts share` (run `hx pause --now` there first).
+- **The plan first.** Per account, each link into the store that will be replaced and the size of what will be copied,
+  and each `linked elsewhere` link (a link to a folder outside the store, or a broken one: left as it is). Then it
+  asks `y/N` (`--yes` skips the question); `n` changes nothing.
+- **Each link into the store** — a whole folder (`projects`, `agents`, …), a `skills` / `plugins` child, or a whole
+  `skills` / `plugins` folder linked by another tool — is replaced by a full real copy of the store's item: the copy is
+  made beside the link first (`.<name>.hx-unshare`), then the link itself is removed (never what is behind it), then
+  the copy takes its place. A link inside the store's item that points back into the store is copied as real files too.
+- **The store is not changed**, and the synced files (`CLAUDE.md`, `settings.json`, …) are already real files and
+  stay. `.credentials.json` and `.claude.json` are never touched.
+- The accounts are removed from `~/.hx/accounts-shared.json` (an account with an item not done stays until a rerun
+  finishes it); a later `hx accounts share` of that account is a first share again, with its backup.
+- **A folder in use** (Windows `EPERM` / `EBUSY`) is skipped and reported, the rest goes on, and the command exits 1:
+  run it again to finish. Running it again when nothing is linked changes nothing.
 
 ## Agent CLIs
 
