@@ -2,10 +2,11 @@
 // one-line fix for this OS. The check functions are pure (command results and platform in, a Check out);
 // doctor() gathers the results so hx run and hx start can reuse it.
 import { execFile } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { DEFAULTS, effectiveRtddBin, labelSpecs, STATE_DIR, type Config, type Labels } from './config.ts';
-import { accountsRule, accountsSet } from './accounts.ts';
+import { type Account, accountDir, accountsRule, accountsSet, configuredAccounts, sharedStoreDir } from './accounts.ts';
+import { type AccountSharing, accountSharing, unsharedItems } from './accounts-share.ts';
 import { agentFor } from './agents/index.ts';
 import { hideWindow, inProcess, resolveCmd } from './exec.ts';
 import { autoStartText, serviceId, taskName, taskState, type TaskState } from './service.ts';
@@ -167,6 +168,81 @@ export function checkAccounts(accounts: unknown): Check {
     : { mark: '✓', label, detail: `${Array.isArray(accounts) ? accounts.length : 0} listed`, required: true };
 }
 
+/** The command that logs in to the account at dir, for this OS (PowerShell on Windows). */
+export function loginCommand(dir: string, platform: Platform): string {
+  return platform === 'win32' ? `in PowerShell: $env:CLAUDE_CONFIG_DIR="${dir}"; claude   then /login` : `CLAUDE_CONFIG_DIR="${dir}" claude   then /login`;
+}
+
+/** An account's folder: a note (`–`) when it is missing (hx run skips that account), never required. */
+export function checkAccountFolder(a: Account, dir: string, exists: boolean, platform: Platform): Check {
+  const label = `account ${a.name} folder`;
+  return exists ? { mark: '✓', label, detail: dir, required: false }
+    : { mark: '–', label, detail: `${dir} does not exist — hx run skips this account`,
+      fix: `correct its configDir in .hx/config.json, or log in to that folder: ${loginCommand(dir, platform)}`, required: false };
+}
+
+/** What doctor knows of an account's .credentials.json: only fs.statSync's answer, the file is never opened.
+ *  `missing`: no such file; `error`: stat failed otherwise (its code). */
+export type CredentialsStat = { size: number; isFile: boolean } | 'missing' | { error: string };
+
+/** The stat of <dir>/.credentials.json: fs.statSync only — never opened, read or parsed. */
+export function credentialsStat(dir: string, stat: (p: string) => { size: number; isFile(): boolean } = statSync): CredentialsStat {
+  try { const st = stat(path.join(dir, '.credentials.json')); return { size: st.size, isFile: st.isFile() }; }
+  catch (e: any) { return e?.code === 'ENOENT' || e?.code === 'ENOTDIR' ? 'missing' : { error: String(e?.code ?? 'error') }; }
+}
+
+/** Logged in: .credentials.json exists and is not empty (its size only). macOS keeps the login in the keychain: not checked. */
+export function checkAccountLogin(a: Account, dir: string, st: CredentialsStat | null, platform: Platform): Check {
+  const label = `account ${a.name} logged in`;
+  const fix = `log in: ${loginCommand(dir, platform)}`;
+  if (platform === 'darwin' || st === null) return { mark: '–', label, detail: 'not checked (macOS keeps the login in the keychain)', required: false };
+  if (st === 'missing') return { mark: '–', label, detail: 'not logged in: no .credentials.json', fix, required: false };
+  if ('error' in st) return { mark: '–', label, detail: `not checked: .credentials.json could not be looked at (${st.error})`, fix, required: false };
+  if (!st.isFile) return { mark: '–', label, detail: 'not logged in: .credentials.json is not a file', fix, required: false };
+  if (st.size === 0) return { mark: '–', label, detail: 'not logged in: .credentials.json is empty', fix, required: false };
+  return { mark: '✓', label, required: false };
+}
+
+/** Shared: every shared item linked to the store (a synced file in sync); else the items not shared and the fix. */
+export function checkAccountShared(s: AccountSharing): Check {
+  const label = `account ${s.account.name} shared`;
+  if (s.skipped === 'store') return { mark: '✓', label, detail: 'it is the shared store', required: false };
+  if (s.skipped === 'missing') return { mark: '–', label, detail: 'not checked: no folder', required: false };
+  const bad = unsharedItems(s);
+  if (!bad.length) return { mark: '✓', label, detail: s.items.length ? `${s.items.length} item${s.items.length === 1 ? '' : 's'}` : 'nothing to share yet', required: false };
+  const missing = bad.filter((i) => i.state === 'missing'), elsewhere = bad.filter((i) => i.state === 'elsewhere');
+  const parts = [
+    ...(missing.length ? [`not shared: ${missing.map((i) => i.rel).join(', ')}`] : []),
+    ...elsewhere.map((i) => `linked elsewhere: ${i.rel} → ${i.note}`),
+  ];
+  return { mark: '–', label, detail: parts.join('; '),
+    fix: `hx accounts share${elsewhere.length ? '   (a link elsewhere is left as is: remove it first to share that item)' : ''}`, required: false };
+}
+
+export interface AccountCheckDeps {
+  exists?: (p: string) => boolean;
+  stat?: (dir: string) => CredentialsStat;
+  sharing?: (a: Account, store: string) => AccountSharing;
+}
+
+/** The three checks of each account (folder, logged in, shared): notes, never required. A missing folder is one line. */
+export function accountChecks(c: { accounts?: Account[]; sharedStore?: string }, platform: Platform, deps: AccountCheckDeps = {}): Check[] {
+  const exists = deps.exists ?? existsSync, stat = deps.stat ?? ((d: string) => credentialsStat(d)), sharing = deps.sharing ?? accountSharing;
+  const store = sharedStoreDir(c);
+  const out: Check[] = [];
+  for (const a of configuredAccounts(c)) {
+    const dir = accountDir(a);
+    const ok = exists(dir);
+    out.push(checkAccountFolder(a, dir, ok, platform));
+    if (!ok) continue;
+    let shared: Check;
+    try { shared = checkAccountShared(sharing(a, store)); }
+    catch (e: any) { shared = { mark: '–', label: `account ${a.name} shared`, detail: `not checked: the folders could not be read (${e?.code ?? 'error'})`, required: false }; }
+    out.push(checkAccountLogin(a, dir, platform === 'darwin' ? null : stat(dir), platform), shared);
+  }
+  return out;
+}
+
 export function checkNoRepo(): Check {
   return { mark: '–', label: 'repo checks', detail: 'skipped: not inside a git repo', fix: 'run hx doctor in your repo', required: false };
 }
@@ -240,7 +316,12 @@ export async function doctor(opts: DoctorOptions = {}): Promise<{ checks: Check[
     checks.push(originCheck, checkConfig(raw !== null, opts.configOptional));
     if (!opts.skipLabels && originCheck.mark === '✓') checks.push(checkLabels(await missingLabels(GH, originCheck.detail!, config.labels, root, t)));
     if (raw !== null) checks.push(checkDefaultBranch(config.defaultBranch), checkGate(config.gateCommand ?? ''));
-    if (accountsSet(raw?.accounts)) checks.push(checkAccounts(raw.accounts));
+    if (accountsSet(raw?.accounts)) {
+      const listed = checkAccounts(raw.accounts);
+      checks.push(listed);
+      // each account (#501): folder, logged in, shared — notes only, never a reason to stop
+      if (listed.mark === '✓') checks.push(...accountChecks(raw as { accounts?: Account[]; sharedStore?: string }, platform));
+    }
     if (raw !== null && !opts.skipAutoStart) {
       const enabled = config.autoStart === true;
       const task = platform !== 'win32' ? undefined : enabled ? await taskState(taskName(serviceId(config.repo ?? '', root)), root) : 'missing';

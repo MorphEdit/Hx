@@ -551,6 +551,10 @@ An account is a Claude config folder, picked per process with `CLAUDE_CONFIG_DIR
   (claude may already have written a transcript under the old one). The last iteration is not moved: a move there
   would end the loop at `max-iterations` and fail the issue instead of handing it back. A checkpoint follows the same
   rule: the session's current account, else another eligible one that sees the transcript, else no checkpoint.
+- **Doctor notes, not failures (#501).** `hx doctor` checks each account's folder, login (the size of
+  `.credentials.json` only: the file is never opened) and sharing (the share planner's view), all as `–` notes:
+  `hx run` already skips a missing folder and holds an account whose login fails, and the owner shares after setting
+  `accounts`, so none of them may block the startup gate. Only an invalid list, which `hx run` refuses, is required.
 
 ## Quality bar (PRD #254)
 

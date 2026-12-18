@@ -550,7 +550,8 @@ them in `.hx/config.json`:
 - `hx run` refuses to start when the list breaks a rule, and says which. An account whose folder does not exist is
   skipped with one log line; when none is left, `hx run` refuses to start and names the folders. It does not
   check logins or sharing.
-- `hx doctor` shows a required `accounts` check: `✗` with the broken rule, else `✓`.
+- `hx doctor` shows a required `accounts` check: `✗` with the broken rule, else `✓`. With a valid list it then checks
+  each account (see [Each account in `hx doctor`](#each-account-in-hx-doctor)).
 - Each account's usage readings and hold are kept for the whole machine in `~/.hx/accounts/` (one file per
   folder, named by a hash of it), so several repos' runners share them. No credential is ever stored there.
 - The pick order: accounts that are not held and have no usage window at or above `usagePauseAt` (until it
@@ -641,7 +642,17 @@ accounts acc1  5h 42% resets 14:05 · 7d 10% resets Dec 21 09:00 · held until 1
   `held until restart (login failed)`: the running runner's in-memory hold after a failed login; else `not held`.
 - The sessions: the running runner's sessions on that account (none while no runner is up).
 
-`hx accounts` prints the same rows without the `accounts` label (`acc1  5h 42% resets 14:05 · …`). Without
+`hx accounts` prints the same rows without the `accounts` label, each ending with the account's sharing state:
+`shared` (every shared item linked to the store, every synced file in sync with the store's copy), `3 items not
+shared` (missing, or linked elsewhere: `hx doctor` names them), `sharing not checked` (the folder does not exist), or
+`shared (the store)` for an account whose folder is the store:
+
+```
+acc1  5h 42% resets 14:05 · 7d 10% resets Dec 21 09:00 · not held · no session · shared
+acc2  5h – · 7d – · not held · no session · 2 items not shared
+```
+
+Without
 `accounts` it says so; with an invalid list it names the broken rule and exits 1; any other argument
 (`-h` / `--help` print `usage: hx accounts`; a lone `--` is ignored) prints the usage and exits 2.
 
@@ -657,6 +668,36 @@ folder: the rows come from `~/.hx/accounts/` and `.hx/live.json` only.
 instead), and one line when `agentCli` is not `claude` (accounts are then ignored).
 
 Without `accounts`, nothing changes: hx adds no `CLAUDE_CONFIG_DIR`, and no account appears in any file or output.
+
+### Each account in `hx doctor`
+
+With a valid `accounts` list, `hx doctor` adds three lines per account after the `accounts` check:
+
+```
+✓ account acc1 folder — C:\Users\you\.claude-acc1
+✓ account acc1 logged in
+✓ account acc1 shared — 9 items
+✓ account acc2 folder — C:\Users\you\.claude-acc2
+– account acc2 logged in — not logged in: .credentials.json is empty
+    fix: log in: in PowerShell: $env:CLAUDE_CONFIG_DIR="C:\Users\you\.claude-acc2"; claude   then /login
+– account acc2 shared — not shared: plugins/tools, CLAUDE.md; linked elsewhere: agents → D:\old\agents
+    fix: hx accounts share   (a link elsewhere is left as is: remove it first to share that item)
+– account acc3 folder — C:\Users\you\.claude-acc3 does not exist — hx run skips this account
+    fix: correct its configDir in .hx/config.json, or log in to that folder: …
+```
+
+| Line | `✓` when | otherwise (`–`, with its fix) |
+|---|---|---|
+| `account acc1 folder` | the account's `configDir` exists | the folder does not exist (`hx run` skips the account); the other two lines are left out |
+| `account acc1 logged in` | its `.credentials.json` exists and is not empty | `not logged in: no .credentials.json`, `not logged in: .credentials.json is empty`; on macOS, where Claude Code keeps the login in the keychain, always `not checked` |
+| `account acc1 shared` | every shared item is a link to the store's item and every synced file is in sync with the store's copy (an account whose folder is the store: `it is the shared store`) | `not shared: <items>` and `linked elsewhere: <item> → <target>`, fix `hx accounts share` |
+
+- The login check looks only at the file's size (`fs.statSync`): `.credentials.json` is never opened, read, parsed
+  or printed.
+- The shared check uses the same planner as `hx accounts share` (the items of the table below); `--dry-run` of the
+  share shows what it would do about each item.
+- None of these lines is required: a missing folder, an account not logged in or unshared items never make
+  `hx doctor` exit 1 and never stop `hx run`'s startup gate. Only an invalid `accounts` list is a required `✗`.
 
 ### Sharing one Claude state (`hx accounts share`)
 

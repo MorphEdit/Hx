@@ -28,7 +28,7 @@ import { ideaFrom, sessionPaths, sessionPrompt } from './grill.ts';
 import { formatSkills, installSkill } from './skills.ts';
 import { doctor, GITATTRIBUTES_LF, render } from './doctor.ts';
 import { accountLines, accountsRule, configuredAccounts, readAccountRows, sharedStoreDir, startAccounts } from './accounts.ts';
-import { liveRunnerRepo, shareAccounts, type ShareOps, unshareAccounts, type UnshareOps } from './accounts-share.ts';
+import { accountSharing, liveRunnerRepo, shareAccounts, sharingText, type ShareOps, unshareAccounts, type UnshareOps } from './accounts-share.ts';
 import { healthPass, readHealth, renderResult } from './health.ts';
 import { crashRollback, hxRoot, installKind, readSelfUpdate, short, watchStatus } from './selfupdate.ts';
 import { addRepo, type Fleet, fleetDir, fleetFile, fleetWorkers, readFleet, readGithubHold, readHold, readRepos, registerRepo, removeRepo, sameRoot, slotsInUse, startFleetRun, writeFleet, writeRepos } from './fleet.ts';
@@ -86,7 +86,7 @@ const HELP = `usage: hx <command> [options]
   status                   the runner, its live sessions, usage limits, and the board; first the needs-human
                            questions waiting on you (answer one with a comment on its issue, e.g. "A")
   accounts                 each Claude account in the accounts setting: its 5 h and 7 d usage and when each resets,
-                           held or not (until when, why), the sessions running on it
+                           held or not (until when, why), the sessions running on it, shared or not
   accounts share [--dry-run] [--yes]
                            link the accounts' Claude folders (projects, skills, …) to the shared store: a full
                            backup and a question the first time, a merge (conflicts to a backup folder), links
@@ -764,7 +764,10 @@ ${ACCOUNTS_USAGE}`); return 2; }
   const rule = accountsRule(c.accounts);
   if (rule) { console.error(`hx accounts: the accounts list in .hx/config.json is invalid: ${rule}`); return 1; }
   const live = readLive(p.stateDir);
-  for (const l of accountLines(readAccountRows(c, live && pidAlive(live.pid) ? live : null), Date.now(), '')) console.log(l);
+  // each row ends with the account's sharing state (#501): shared, N items not shared, or not checked (no folder)
+  const store = sharedStoreDir(c), list = configuredAccounts(c);
+  const sharing = (i: number) => { try { return sharingText(accountSharing(list[i], store)); } catch { return 'sharing not checked'; } };
+  accountLines(readAccountRows(c, live && pidAlive(live.pid) ? live : null), Date.now(), '').forEach((l, i) => console.log(`${l} · ${sharing(i)}`));
   return 0;
 }
 
