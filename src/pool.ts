@@ -35,6 +35,7 @@ import { appendTestedTree, readTestedTrees, reusableTree, reuseTestedTreesError,
 import { addBlockers, narrowedBody, narrowedComment, parseSizeReply, SIZE_FITS, SIZE_NARROWED, SIZE_SPLIT, withTrailers, type SizeChild } from './size.ts';
 import { formatIssue, INLINE_CAP, inlineBlock, inlineToken, issueStep, type IssueData } from './issuetext.ts';
 import { PROMPTS, renderPrompt } from './prompts.ts';
+import { adoptJob, holdForSuccessor, jobHandle, setupJobObject } from './jobobject.ts';
 import { appendSkills, resolveSkills, rtddCheck, rtddEnv, SKILL_CHECKS, skillNames, skillsLogLine, type Skill } from './skills.ts';
 
 /** Tries in a row at one sha before a failing worktree setup turns the gate red. */
@@ -85,6 +86,9 @@ export interface PoolOptions {
   // and the decision and load-history clock (default Date.now)
   loadReader?: () => LoadReading | null;
   loadClock?: () => number;
+  // test-only: the job object setup (#493) instead of setupJobObject, called with the log; HX_JOB_OBJECT=0 (the tests)
+  // turns the real one off
+  jobSetup?: (log: (line: string) => void) => Promise<unknown>;
 }
 
 /** Where `hx run` keeps its log: `<stateDir>/run.log` (one old file, `run.log.1`). */
@@ -393,6 +397,14 @@ async function pool(p: Project, o: PoolOptions): Promise<number> {
       log(`self-update: the runner on the old version did not start (${r.reason}) — carrying on`);
     }
   }
+  // the Windows job object (#493), before anything is claimed: every process started from here ends with this runner,
+  // however it ends. A self-update's runner is in the job of the runner that made it, which holds it open
+  if (ho?.job) adoptJob(ho.job, (l) => log(l));
+  else if (o.jobSetup) await o.jobSetup((l) => log(l));
+  else if (process.env.HX_JOB_OBJECT !== '0') await setupJobObject({ log: (l) => log(l) });
+  // handed over to a new runner: the one that made the job stays, holding it, while the runners after it live
+  const handedOver = (pid: number): Promise<number> => jobHandle() !== undefined
+    ? holdForSuccessor({ stateDir: p.stateDir, successor: pid, log: (l) => log(l), signal: o.signal }) : Promise.resolve(0);
 
   // skills: resolved once per run (rtdd only when its binary works and .rtdd/ is on origin)
   const skills = await resolveSkills(p.root, c.roleSkills ?? {}, c.skillMaxChars,
@@ -793,6 +805,7 @@ A human needs to look: fix the cause, then remove the \`${c.labels.blocked}\` la
   // owns its children (fleetChild). true: a new runner took over and this one exits.
   if (c.selfUpdate && o.watch && fleetChild) log('self-update: off under hx fleet run');
   let selfUpdateAt = -Infinity;
+  let restartedPid = 0; // the runner a self-update handed over to
   let selfUpdateSkip = ''; // the skip reason last logged: once per reason
   const selfUpdateCheck = async (): Promise<boolean> => {
     selfUpdateAt = Date.now();
@@ -821,6 +834,7 @@ A human needs to look: fix the cause, then remove the \`${c.labels.blocked}\` la
     try { writeSelfUpdate(p.stateDir, s); } catch {}
     const r = await restart({ root, args: runArgs, cwd: p.root, stateDir: p.stateDir });
     if (r.ok) {
+      restartedPid = r.pid;
       const line = `self-update: restarted — pid ${r.pid} took over`;
       log(line);
       // read again: the new runner may have written the file since
@@ -1070,12 +1084,12 @@ A human needs to look: fix the cause, then remove the \`${c.labels.blocked}\` la
     const root = hxRoot();
     await rollbackWatch(p.stateDir, root, rollbackWhy, (l) => log(l));
     const r = await restart({ root, args: runArgs, cwd: p.root, stateDir: p.stateDir });
-    if (r.ok) { log(`self-update: restarted — pid ${r.pid} took over`); return 0; }
+    if (r.ok) { log(`self-update: restarted — pid ${r.pid} took over`); return handedOver(r.pid); }
     log(`self-update: the runner on the old version did not start (${r.reason})`);
     return 1;
   }
   if (crash) throw crash;
-  if (restarted) return 0;
+  if (restarted) return handedOver(restartedPid);
   if (fatal) return 2;
   return failures ? 1 : 0;
 }

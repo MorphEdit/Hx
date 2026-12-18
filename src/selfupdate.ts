@@ -11,6 +11,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { hideWindow, killTree, run } from './exec.ts';
 import { failingTests } from './held.ts';
+import { jobHolder, JOB_ENV } from './jobobject.ts';
 // plain JS: the release lookup and the npm call `hx update` uses
 import { latestTag, npmInstall, REPO } from '../bin/install.mjs';
 
@@ -278,6 +279,9 @@ export async function restart(o: { root: string; args: string[]; cwd: string; st
   // detached: it has no console of its own to share, so its children hide theirs (HX_SHARE_CONSOLE is not passed on)
   const env: NodeJS.ProcessEnv = { ...process.env, HX_SELFUPDATE_READY: marker, HX_SELFUPDATE_FROM: String(process.pid) };
   delete env.HX_SHARE_CONSOLE;
+  // created inside this runner's job object (#493): it adopts that job, whose holder stays while it runs
+  const holder = jobHolder();
+  if (holder !== undefined) env[JOB_ENV] = String(holder); else delete env[JOB_ENV];
   const out = openRunnerOut(o.stateDir);
   const child = spawn(process.execPath, [path.join(o.root, 'bin', 'hx.mjs'), ...o.args], {
     cwd: o.cwd, detached: true, stdio: ['ignore', out ?? 'ignore', out ?? 'ignore'], windowsHide: hideWindow(), env,
@@ -295,9 +299,10 @@ export async function restart(o: { root: string; args: string[]; cwd: string; st
   }
 }
 
-/** In a runner a self-update started: the old runner's pid (its run lock is taken over) and the marker to write. */
-export function handover(): { from: number; ready: string } | null {
-  const from = Number(process.env.HX_SELFUPDATE_FROM), ready = process.env.HX_SELFUPDATE_READY;
-  delete process.env.HX_SELFUPDATE_FROM; delete process.env.HX_SELFUPDATE_READY; // never passed on to sessions
-  return from && ready ? { from, ready } : null;
+/** In a runner a self-update started: the old runner's pid (its run lock is taken over), the marker to write, and
+ *  the pid holding the job object it was created in (#493), when there is one. */
+export function handover(): { from: number; ready: string; job?: number } | null {
+  const from = Number(process.env.HX_SELFUPDATE_FROM), ready = process.env.HX_SELFUPDATE_READY, job = Number(process.env[JOB_ENV]);
+  delete process.env.HX_SELFUPDATE_FROM; delete process.env.HX_SELFUPDATE_READY; delete process.env[JOB_ENV]; // never passed on to sessions
+  return from && ready ? { from, ready, ...(Number.isSafeInteger(job) && job > 0 ? { job } : {}) } : null;
 }

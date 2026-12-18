@@ -500,6 +500,28 @@ Hx builds itself, so a watching runner would otherwise run the morning's code al
   hard kill) is read from what is left: a run lock naming a dead pid with no exit record of that pid is shown as
   `died without a record`. Restarting stays the supervisor's job: a bare `hx run --watch` is not restarted.
 
+## Job object (#493)
+
+Hx kills a session's tree when it ends a turn and every session on a force quit, but only from its own exit path. A
+runner that dies another way (its console closed, `taskkill /F` without `/T`, a crash past its handlers) used to leave
+the claude sessions, their test runs and their node / git children running, spending tokens and holding worktree files.
+- **One job per runner, kill on close.** On Windows `hx run` puts itself, before it claims anything, in a Job Object
+  with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` and no breakaway, so every process it starts after that is in the job,
+  grandchildren included. The runner holds the job's only handle; when its process ends for any reason, Windows closes
+  that handle and ends everything in the job.
+- **A helper, not a native module.** Node has no API for it, so `src/jobobject.ts` starts Windows PowerShell once
+  (full path, no shell, no window, the script as `-EncodedCommand` with only the runner's pid in it): a few lines of
+  C# create the job, assign the runner, duplicate the handle into the runner (not inheritable, so no child holds the
+  job open) and exit. The helper is not in the job and keeps no handle.
+- **Optional.** On another OS, or when the helper fails or does not answer within 20 s, the runner logs one line
+  (`job object: unavailable — <reason>`) and runs as before. `HX_JOB_OBJECT=0` turns it off (the tests set it).
+- **A self-update keeps the job alive.** The new runner is created inside the old runner's job (Node cannot ask for a
+  breakaway), and that job cannot outlive the runner that made it: Node already put that runner in a kill-on-close
+  job of its own (libuv's, whose handle no other process can get), and ours is nested in it. So the runner that made
+  the job stays after the handover, idle and holding it, while the runners after it live (it follows each handover as
+  `hx supervise` does), then exits with the code a supervisor expects. The later runners adopt the job
+  (`HX_SELFUPDATE_JOB`) instead of making their own, so only the first one waits.
+
 ## Quality bar (PRD #254)
 
 Review checks that every criterion is met, not that the result is good. A PRD may name a real product to
