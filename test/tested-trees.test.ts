@@ -260,6 +260,8 @@ test('hx run: every session gets HX_TESTED_TREES; hx\'s own ship --resume gets i
   const envs = sessionEnvs(fakeDir);
   assert.ok(envs.some((x) => x.role === 'implement') && envs.some((x) => x.role === 'audit'), JSON.stringify(envs));
   for (const x of envs) assert.equal(x.testedTrees, file, JSON.stringify(x));
+  // and HX_FLAKY_FILE the same way (#503): ship appends its files that failed only under load there
+  for (const x of envs) assert.equal(x.flakyFile, path.resolve(stateDir, 'flaky.json'), JSON.stringify(x));
   // the implementer's ship --no-merge ran the tests (with the variable) and recorded them; hx's ship --resume, given the
   // variable, found that pass for the unmoved tree and did not run them again
   assert.deepEqual(seen(out), [file]);

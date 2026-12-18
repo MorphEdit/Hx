@@ -6,7 +6,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DEFAULTS } from '../src/config.ts';
-import { docsText } from './docs-text.ts';
+import { designText, docsText } from './docs-text.ts';
 import { DIRECT_MAX_CRITERIA } from '../src/tiers.ts';
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -659,4 +659,24 @@ test('guide: the gauntlet\'s engine check for acceptance criteria (PRD #436)', a
     'after the critic\'s findings on a critic FAIL', 'one `- [ ]` item per user-visible behaviour', 'no new requirement',
     'its reviser runs before `prd-hardened`', 'run.log FAIL line', '`<!-- hx-gauntlet -->`', 'With `gauntlet: false` there is no check'])
     assert.ok(entry.includes(s), s);
+});
+
+test('the alone-rerun, its 5-file limit, .hx/flaky.json and the "fails under load" issue: design.md gate section and the guide (#503)', () => {
+  const d = designText();
+  const gate = d.slice(d.indexOf('A red gate is checked alone first'), d.indexOf('## Where the suite'));
+  assert.ok(gate.length > 0, 'the gate section holds the alone-rerun');
+  assert.match(gate, /one at a time with concurrency 1/);
+  assert.match(gate, /at most 5/);
+  assert.match(gate, /More than 5 failed files[^.]*red with no rerun/);
+  assert.match(gate, /`\.hx\/flaky\.json`/);
+  assert.match(gate, /`test <file> fails under load`/);
+  assert.match(gate, /3 or more such entries within 7 days/);
+  assert.match(gate, /fourth failure files no second issue/);
+  assert.match(gate, /not a red-main one/);
+  assert.match(gate, /HX_FLAKY_FILE/);
+  const g = docsText();
+  assert.match(g, /`HX_FLAKY_FILE` to `\.hx\/flaky\.json`/);
+  assert.match(g, /`test <file> fails under load`/);
+  assert.match(g, /3 or more such entries\s+within the last 7 days/);
+  assert.match(g, /it blocks no claim/);
 });

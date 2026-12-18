@@ -121,6 +121,7 @@ test('a file that fails only with the others: the gate is green, logs "failed on
 test('a file that fails alone too: red as before, the fix issue holds its alone-run output; green again after the fix', E2E, async () => {
   setMain({ 't/c.test.js': 'fail', BROKEN: 'x' });
   rmSync(calls, { force: true });
+  rmSync(path.join(stateDir, 'flaky.json'), { force: true }); // the records of the test before do not count here
   writeFileSync(stateFile, JSON.stringify({ comments: [], prs: [], issues: [] }));
   const { rc, lines } = await runLogged();
   assert.equal(rc, 0, lines.join('\n'));
@@ -170,4 +171,56 @@ test('Ctrl+C during the alone-rerun: the result is aborted and the alone-run is 
   assert.equal(r.ok, false);
   const pid = Number(readFileSync(pidFile, 'utf8'));
   assert.ok(pid > 0 && !alive(pid), `the alone-run ${pid} is not left running`);
+});
+
+// ---- the "fails under load" issue (#503) ----
+const DAY = 86_400_000;
+const ago = (days: number) => new Date(Date.now() - days * DAY).toISOString();
+const underLoadIssues = () => JSON.parse(readFileSync(stateFile, 'utf8')).issues.filter((i: any) => / fails under load$/.test(i.title));
+
+test('the third "failed only under load" within 7 days files one "fails under load" issue that blocks nothing; a fourth files no second', E2E, async () => {
+  setMain({ 't/h.test.js': null, 't/a.test.js': 'load', 't/b.test.js': 'ok', 't/c.test.js': null, BROKEN: null });
+  writeFileSync(path.join(stateDir, 'flaky.json'), JSON.stringify({ underLoad: [
+    { file: 't/a.test.js', sha: 'aaaa1111', at: ago(6) }, { file: 't/b.test.js', sha: 'bbbb0000', at: ago(5) }, { file: 't/a.test.js', sha: 'aaaa2222', at: ago(1) }] }));
+  writeFileSync(stateFile, JSON.stringify({ comments: [], prs: [], issues: [{ number: 1, title: 'task 1', body: '', state: 'OPEN', labels: [DEFAULTS.labels.ready] }] }));
+  const { rc, lines } = await runLogged();
+  assert.equal(rc, 0, lines.join('\n'));
+  const filed = underLoadIssues();
+  assert.equal(filed.length, 1, lines.join('\n'));
+  const u = filed[0];
+  assert.equal(u.title, 'test t/a.test.js fails under load');
+  assert.deepEqual(u.labels, [DEFAULTS.labels.ready], 'an ordinary issue: no gate-fix label');
+  assert.match(u.body, /aaaa1111/);
+  assert.match(u.body, /aaaa2222/);
+  assert.match(u.body, /passes alone but fails in the parallel suite under load/);
+  assert.ok(lines.some((l) => new RegExp(`gate: filed #${u.number} — t/a\.test\.js failed only under load 3 times in 7 days`).test(l)), lines.join('\n'));
+  // it blocks nothing: the gate stays green, no fix issue, no red issue, and #1 was still claimed and done
+  assert.ok(!lines.some((l) => /gate RED/.test(l)), lines.join('\n'));
+  assert.equal(fixIssues().length, 0);
+  const g = readGate(stateDir);
+  assert.equal(g.last?.ok, true);
+  assert.equal(g.fixIssue, undefined);
+  const s = JSON.parse(readFileSync(stateFile, 'utf8'));
+  assert.equal(s.issues.find((i: any) => i.number === 1).state, 'CLOSED', lines.join('\n'));
+  assert.ok(lines.some((l) => /\[#1\] impl:/.test(l)), lines.join('\n'));
+  const f = readFlaky(stateDir);
+  assert.deepEqual(f.filed?.map((x) => [x.file, x.issue]), [['t/a.test.js', u.number]]);
+  // the gate ran again after each merge: a fourth (and later) failure of the same file, still one issue
+  assert.ok(f.underLoad.filter((x) => x.file === 't/a.test.js').length >= 4, JSON.stringify(f.underLoad));
+  // and a later run with the file failing only under load again files no second issue either
+  const again = await runLogged();
+  assert.equal(again.rc, 0, again.lines.join('\n'));
+  assert.equal(underLoadIssues().length, 1, again.lines.join('\n'));
+});
+
+test('three "failed only under load" spread over more than 7 days file no issue', E2E, async () => {
+  writeFileSync(path.join(stateDir, 'flaky.json'), JSON.stringify({ underLoad: [
+    { file: 't/a.test.js', sha: 'aaaa1111', at: ago(10) }, { file: 't/a.test.js', sha: 'aaaa2222', at: ago(5) }] }));
+  writeFileSync(stateFile, JSON.stringify({ comments: [], prs: [], issues: [] }));
+  const { rc, lines } = await runLogged();
+  assert.equal(rc, 0, lines.join('\n'));
+  assert.equal(readGate(stateDir).last?.underLoad?.[0], 't/a.test.js', lines.join('\n'));
+  assert.equal(readFlaky(stateDir).underLoad.length, 3);
+  assert.equal(underLoadIssues().length, 0, lines.join('\n'));
+  assert.equal(readFlaky(stateDir).filed, undefined);
 });

@@ -20,6 +20,7 @@ import { githubLine } from './ghlimit.ts';
 import { workersLine } from './load.ts';
 import { outsideTestEnv, testConcurrencyError } from './concurrency.ts';
 import { reuseTestedTreesError, testedTreesEnv } from './tested.ts';
+import { flakyEnv } from './flaky.ts';
 import { DEFAULT_PORT, serveDashboard, serveFleetDashboard } from './dashboard.ts';
 import { countCriteria, fileBug, filePrd, withIdea } from './prd.ts';
 import { DIRECT_MAX_CRITERIA } from './tiers.ts';
@@ -550,7 +551,7 @@ async function interview(args: string[], iv: Interview): Promise<{ code: number;
   // the user talks to this session directly: inherited stdio, no shell
   await new Promise<void>((resolve, reject) => {
     const child = spawn(...resolveCmd(agent.bin(c), agent.interactiveArgs(c.model, c.effort, prompt)), { cwd: p.root, stdio: 'inherit',
-      env: { ...process.env, ...trustedEnv(trusted), ...outsideTestEnv(c), ...testedTreesEnv(p.stateDir, c) } });
+      env: { ...process.env, ...trustedEnv(trusted), ...outsideTestEnv(c), ...testedTreesEnv(p.stateDir, c), ...flakyEnv(p.stateDir) } });
     child.on('error', reject).on('exit', () => resolve());
   });
   let text = existsSync(paths.out) ? readFileSync(paths.out, 'utf8') : '';

@@ -34,7 +34,7 @@ import { HELD_STATUS, heldComment, mergeFailure, readHeld, setHeld } from './hel
 import { decideTarget, initialTarget, loadReading, mayClaim, startSampler, type LoadReading, type LoadSnapshot } from './load.ts';
 import { appendLoadLine, loadLineOf, pruneLoadLines } from './loadlog.ts';
 import { concurrencyEnv, outsideTestEnv, testConcurrencyError, testConcurrencyValue } from './concurrency.ts';
-import { recordUnderLoad } from './flaky.ts';
+import { dueUnderLoad, flakyEnv, readFlaky, recordFiled, recordUnderLoad, underLoadIssueBody, underLoadIssueTitle } from './flaky.ts';
 import { appendTestedTree, readTestedTrees, reusableTree, reuseTestedTreesError, TESTED_TREES_FILE, testedTreesEnv } from './tested.ts';
 import { addBlockers, narrowedBody, narrowedComment, parseSizeReply, SIZE_FITS, SIZE_NARROWED, SIZE_SPLIT, withTrailers, type SizeChild } from './size.ts';
 import { formatIssue, INLINE_CAP, inlineBlock, inlineToken, issueStep, type IssueData } from './issuetext.ts';
@@ -51,9 +51,9 @@ const SHIP = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'scri
 // how agents read an issue: it prints only the comments by accounts in HX_TRUSTED
 export const ISSUE_SCRIPT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'issue.mjs').replace(/\\/g, '/');
 
-/** A session's HX_TEST_CONCURRENCY from its runner (counted as in flight), else the n = 1 value; and its HX_TESTED_TREES (#351). */
+/** A session's HX_TEST_CONCURRENCY from its runner (counted as in flight), else the n = 1 value; its HX_TESTED_TREES (#351) and HX_FLAKY_FILE (#503). */
 const sessionTestEnv = (ctx: WorkContext, p: Project) =>
-  ({ ...(ctx.testEnv ? ctx.testEnv() : outsideTestEnv(p.config)), ...testedTreesEnv(p.stateDir, p.config) });
+  ({ ...(ctx.testEnv ? ctx.testEnv() : outsideTestEnv(p.config)), ...testedTreesEnv(p.stateDir, p.config), ...flakyEnv(p.stateDir) });
 
 /** The env every Claude session gets: HX_TRUSTED = the trusted set, which scripts/issue.mjs filters comments by. */
 export function trustedEnv(trusted: Set<string>): { HX_TRUSTED: string } {
@@ -675,6 +675,7 @@ A human needs to look: fix the cause, then remove the \`${c.labels.blocked}\` la
           await recordTree(r);
           if (r.underLoad?.length) {
             try { recordUnderLoad(p.stateDir, r.underLoad, r.sha, r.at); } catch (e: any) { log(`gate: recording the files that failed only under load failed: ${e.message}`); }
+            await fileUnderLoadIssues();
           }
         }
         const wasRed = gateRed();
@@ -712,6 +713,20 @@ A human needs to look: fix the cause, then remove the \`${c.labels.blocked}\` la
       } while (gateAgain);
     })().finally(() => { gateRunning = null; wake(); });
     return gateRunning;
+  };
+  // a file that failed only under load UNDER_LOAD_COUNT times within 7 days (#503): one ordinary issue each, never a
+  // gate fix — not gs.fixIssue, no gateFix label, the gate's state untouched; a failure here is only logged
+  const fileUnderLoadIssues = async () => {
+    let due: ReturnType<typeof dueUnderLoad> = [];
+    try { due = dueUnderLoad(readFlaky(p.stateDir), Date.now()); } catch (e: any) { log(`gate: reading .hx/flaky.json failed: ${e.message}`); }
+    for (const d of due) {
+      try {
+        const url = await gh.createIssue(c.repo, underLoadIssueTitle(d.file), underLoadIssueBody(d), [c.labels.ready]);
+        const n = Number(/\/issues\/(\d+)/.exec(url)?.[1]) || 0;
+        if (n) recordFiled(p.stateDir, d.file, n, new Date().toISOString());
+        log(`gate: filed #${n || '?'} — ${d.file} failed only under load ${d.entries.length} times in 7 days`);
+      } catch (e: any) { log(`gate: filing the "fails under load" issue for ${d.file} failed: ${e.message}`); }
+    }
   };
   const fileGateIssue = async (r: GateResult) => {
     if (gs.fixIssue && (await gh.issueState(c.repo, gs.fixIssue)) === 'OPEN') return; // one fix issue per red
