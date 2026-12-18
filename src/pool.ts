@@ -34,9 +34,9 @@ import { concurrencyEnv, outsideTestEnv, testConcurrencyError, testConcurrencyVa
 import { appendTestedTree, readTestedTrees, reusableTree, reuseTestedTreesError, TESTED_TREES_FILE, testedTreesEnv } from './tested.ts';
 import { addBlockers, narrowedBody, narrowedComment, parseSizeReply, SIZE_FITS, SIZE_NARROWED, SIZE_SPLIT, withTrailers, type SizeChild } from './size.ts';
 import { formatIssue, INLINE_CAP, inlineBlock, inlineToken, issueStep, type IssueData } from './issuetext.ts';
+import { PROMPTS, renderPrompt } from './prompts.ts';
 import { appendSkills, resolveSkills, rtddCheck, rtddEnv, SKILL_CHECKS, skillNames, skillsLogLine, type Skill } from './skills.ts';
 
-const PROMPTS = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'prompts');
 /** Tries in a row at one sha before a failing worktree setup turns the gate red. */
 const SETUP_TRIES = 3;
 /** How often a run reads the GitHub API budget (gh api rate_limit), at most. */
@@ -1337,7 +1337,7 @@ async function work(p: Project, a: SessionAction, ctx: WorkContext): Promise<Goa
     return runGoal({
       agent, bin: agent.bin(c), cwd, model: m.model, effort: m.effort, extraArgs: workerArgs(c), timeoutMs: c.turnTimeoutMinutes * 60_000,
       stallMs: c.stallMinutes * 60_000, sweepRoot: c.worktreeRoot,
-      prompt: appendSkills(render(readFileSync(path.join(PROMPTS, promptFile), 'utf8'), v), skills, PROMPTS),
+      prompt: appendSkills(renderPrompt(promptFile, v), skills, PROMPTS),
       continuePrompt: render(readFileSync(path.join(PROMPTS, 'continue.md'), 'utf8'), v),
       promise, altPromise, maxIterations: c.maxIterations, signal: ctx.signal,
       env: rtddEnv(env, skills.some((s) => s.name === 'rtdd'), effectiveRtddBin(c)),

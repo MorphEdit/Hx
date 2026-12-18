@@ -195,6 +195,7 @@ test('audit PASS but the merge hits a rebase conflict: a merge round, the audit 
   // the re-audit is told the sha the first audit passed, and to check the commits since it
   const [first, second] = auditPrompts(5);
   assert.doesNotMatch(first, /re-audit/);
+  assert.ok(first.includes('lone-CR') && !first.includes('{{HOSTILE_INPUTS}}'), 'the hostile-input list (#483)');
   assert.ok(second.includes(`the previous audit PASSED at ${auditedSha(5, 1)}`), second);
   assert.ok(second.includes(`git log --oneline ${auditedSha(5, 1)}..HEAD`), second);
 });

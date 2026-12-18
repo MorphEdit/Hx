@@ -17,7 +17,7 @@ import { fileURLToPath } from 'node:url';
 import { runGoal } from '../src/agent.ts';
 import { DEFAULTS, workerArgs } from '../src/config.ts';
 import { auditVerdict, ISSUE_SCRIPT, trustedEnv } from '../src/pool.ts';
-import { render } from '../src/state.ts';
+import { renderPrompt } from '../src/prompts.ts';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const sh = (cmd, args, opts = {}) => execFileSync(cmd, args, { encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'], ...opts });
@@ -71,7 +71,6 @@ log('pushed 6 base + 12 PR branches, filed 6 issues');
 const cases = [];
 for (let i = 1; i <= 6; i++) for (const kind of ['ok', 'bug']) cases.push({ issue: i, kind });
 cases.sort(() => Math.random() - 0.5);
-const template = readFileSync(path.join(here, '..', 'prompts', 'audit.md'), 'utf8');
 const logDir = path.join(here, 'results', 'audit-eval-logs');
 rmSync(logDir, { recursive: true, force: true });
 mkdirSync(logDir, { recursive: true });
@@ -88,7 +87,7 @@ async function audit(cse) {
   let tokens = 0;
   const r = await runGoal({
     bin: config.claudeBin, cwd: dir, model: config.model, effort: config.effort, extraArgs: workerArgs(config),
-    timeoutMs: 30 * 60_000, prompt: render(template, vars), promise, maxIterations: 3,
+    timeoutMs: 30 * 60_000, prompt: renderPrompt('audit.md', vars), promise, maxIterations: 3,
     env: trustedEnv(new Set([owner.toLowerCase()])), // the issues were filed as the gh login
     continuePrompt: `Continue the audit and end with the VERDICT / FINDINGS block and <promise>${promise}</promise>.`,
     onEvent: (ev) => appendFileSync(path.join(logDir, `${i}-${kind}.jsonl`), JSON.stringify(ev) + '\n'),
