@@ -122,6 +122,20 @@ function barChart(days) {
   return svg;
 }
 
+// the machine's Claude accounts (issue 496), one per folder: 5 h and 7 d use and their resets, held or not, sessions
+function accountWindow(label, w) {
+  return label + ' ' + (w && Number.isFinite(w.pct) && Number.isFinite(w.resetsAt) ? Math.round(w.pct) + '% · resets ' + when(w.resetsAt) : '–');
+}
+function accountList(rows) {
+  return el('ul', { id: 'accounts', class: 'sessions' }, rows.map((a) => {
+    const h = a.held && typeof a.held === 'object' ? a.held : null;
+    const ss = Array.isArray(a.sessions) ? a.sessions : [];
+    return el('li', {}, el('b', {}, String(a.name ?? '')), ' · ' + accountWindow('5h', a.fiveHour) + ' · ' + accountWindow('7d', a.sevenDay) + ' · ',
+      h ? [badge('warn', 'held'), ' until ' + (h.until === 'restart' ? 'restart' : when(h.until)) + ' (' + String(h.reason ?? '') + ')'] : badge('ok', 'not held'),
+      ' · ' + (ss.length ? ss.map((x) => '#' + String(x.number ?? '') + (x.kind ? ' ' + String(x.kind) : '')).join(', ') : 'no session'));
+  }));
+}
+
 function renderFleet(f) {
   const body = $('fleet-body');
   body.className = '';
@@ -130,6 +144,7 @@ function renderFleet(f) {
     el('div', { class: 'kv' }, el('span', {}, 'slots ', el('b', {}, num(f.slotsInUse ?? 0) + ' / ' + num(f.fleetWorkers))),
       h ? el('span', {}, badge('warn', 'hold'), ' until ', el('b', {}, when(h.until)),
         h.reason ? ' · ' + String(h.reason) : '', h.repo ? ' · ' + String(h.repo) : '') : null),
+    Array.isArray(f.accounts) && f.accounts.length ? [el('h3', {}, 'Accounts'), accountList(f.accounts)] : null,
     el('h3', {}, 'Tokens per day'),
     (f.tokensByDay || []).length ? barChart(f.tokensByDay) : el('p', { class: 'mute' }, 'no usage recorded yet'));
 }

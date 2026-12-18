@@ -27,7 +27,7 @@ import { agentFor } from './agents/index.ts';
 import { ideaFrom, sessionPaths, sessionPrompt } from './grill.ts';
 import { formatSkills, installSkill } from './skills.ts';
 import { doctor, GITATTRIBUTES_LF, render } from './doctor.ts';
-import { startAccounts } from './accounts.ts';
+import { accountLines, accountsRule, configuredAccounts, readAccountRows, startAccounts } from './accounts.ts';
 import { healthPass, readHealth, renderResult } from './health.ts';
 import { crashRollback, hxRoot, installKind, readSelfUpdate, short, watchStatus } from './selfupdate.ts';
 import { addRepo, type Fleet, fleetDir, fleetFile, fleetWorkers, readFleet, readGithubHold, readHold, readRepos, registerRepo, removeRepo, sameRoot, slotsInUse, startFleetRun, writeFleet, writeRepos } from './fleet.ts';
@@ -84,6 +84,8 @@ const HELP = `usage: hx <command> [options]
                            (autoRelease: hx run releases by itself, minor per closed PRD, patch for fixes)
   status                   the runner, its live sessions, usage limits, and the board; first the needs-human
                            questions waiting on you (answer one with a comment on its issue, e.g. "A")
+  accounts                 each Claude account in the accounts setting: its 5 h and 7 d usage and when each resets,
+                           held or not (until when, why), the sessions running on it
   pause [--now]            stop claiming new work; running sessions finish (--now: they commit,
                            push and leave a handoff note, then stop). Works on a running hx run.
   resume                   clear a pause; then hx run continues where it stopped
@@ -174,6 +176,7 @@ export async function main(argv: string[]): Promise<number> {
     case 'service': return serviceCmd(args);
     case 'release': return releaseCmd(args);
     case 'status': return status();
+    case 'accounts': return accountsCmd(args);
     case 'pause': return pause(args);
     case 'resume': return resume();
     case 'usage': return usage(args);
@@ -684,6 +687,8 @@ export async function status(p = loadProject(), o: { github?: boolean; procs?: (
   } else {
     console.log('runner   not running');
   }
+  // each account (#496): usage, hold and sessions; nothing without accounts
+  for (const l of accountLines(readAccountRows(c, live && pidAlive(live.pid) ? live : null), Date.now())) console.log(l);
   // a run lock left behind: the runner died with no exit record (#472), or it recorded how it ended (a crash, a signal)
   const dead = diedWithoutRecord(p.stateDir), rec = live && !pidAlive(live.pid) ? readExitRecord(p.stateDir, live.pid) : null;
   if (dead) console.log(`runner   died without a record — pid ${dead.pid}, last seen ${dead.lastSeen ? `${new Date(dead.lastSeen).toLocaleString()} (${ago(dead.lastSeen)} ago)` : 'never'}`);
@@ -731,6 +736,24 @@ ${tl}`);
     const mm = mismatchedSessions(recs);
     if (mm) console.log(`model mismatch: ${mm} session(s) — see run.log`);
   }
+  return 0;
+}
+
+const ACCOUNTS_USAGE = 'usage: hx accounts';
+
+/** `hx accounts`: one row per configured account, as in hx status. */
+export function accountsCmd(args: string[], p?: ReturnType<typeof loadProject>): number {
+  if (args[0] === '--') args = args.slice(1); // the end of options: nothing follows it here
+  if (args.length === 1 && (args[0] === '-h' || args[0] === '--help')) { console.log(ACCOUNTS_USAGE); return 0; }
+  if (args.length) { console.error(`hx accounts: unknown ${args[0].startsWith('-') ? 'option' : 'subcommand'} ${args[0]}
+${ACCOUNTS_USAGE}`); return 2; }
+  p ??= loadProject();
+  const c = p.config;
+  if (!configuredAccounts(c).length) { console.log('no accounts set: hx runs on one account (see "accounts" in docs/guide.md)'); return 0; }
+  const rule = accountsRule(c.accounts);
+  if (rule) { console.error(`hx accounts: the accounts list in .hx/config.json is invalid: ${rule}`); return 1; }
+  const live = readLive(p.stateDir);
+  for (const l of accountLines(readAccountRows(c, live && pidAlive(live.pid) ? live : null), Date.now(), '')) console.log(l);
   return 0;
 }
 

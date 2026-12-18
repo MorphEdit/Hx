@@ -276,6 +276,7 @@ function renderNow(s) {
     if (bw.length) parts.push(el('div', { class: 'kv' }, bw.map((w) => el('span', {}, String(w.line ?? '')))));
     if (r.github && r.github.line) parts.push(el('div', { class: 'kv' }, el('span', {}, String(r.github.line))));
   }
+  if (Array.isArray(s.accounts) && s.accounts.length) parts.push(accountsTable(s.accounts));
   const g = s.gate;
   parts.push(el('div', { class: 'kv' }, el('span', {}, 'gate ', !g ? badge('mute', 'no run yet') : g.ok ? badge('ok', 'green') : badge('bad', 'RED')),
     g ? el('span', {}, 'at ', el('code', {}, String(g.sha ?? '').slice(0, 7)), ' · ', when(g.at)) : null,
@@ -296,6 +297,22 @@ function renderNow(s) {
       : el('p', { class: 'mute' }, 'no sessions'));
   }
   fill(body, parts);
+}
+// each Claude account (issue 496): 5 h and 7 d use and their resets, held or not, its sessions; a window without a reading is –
+const resetAt = (ms) => { const d = new Date(Number(ms)); return Number.isNaN(d.getTime()) ? '–' : d.toLocaleString(); };
+function accountWindow(w) {
+  return w && Number.isFinite(w.pct) && Number.isFinite(w.resetsAt) ? Math.round(w.pct) + '% · resets ' + resetAt(w.resetsAt) : '–';
+}
+function accountHeld(h) {
+  if (!h || typeof h !== 'object') return badge('ok', 'not held');
+  return el('span', {}, badge('warn', 'held'), ' until ', el('b', {}, h.until === 'restart' ? 'restart' : resetAt(h.until)), ' (' + String(h.reason ?? '') + ')');
+}
+function accountsTable(rows) {
+  return el('div', { id: 'accounts' }, el('span', { class: 'label' }, 'ACCOUNTS'), table(['account', '5h', '7d', 'held', 'sessions'], rows.map((a) => {
+    const ss = Array.isArray(a.sessions) ? a.sessions : [];
+    return [String(a.name ?? ''), accountWindow(a.fiveHour), accountWindow(a.sevenDay), accountHeld(a.held),
+      ss.length ? el('span', {}, ss.flatMap((x, i) => [i ? ', ' : null, issueLink(x.number), x.kind ? ' ' + String(x.kind) : null])) : 'none'];
+  })));
 }
 // elapsed times tick every second on the client from `since`
 setInterval(() => {
