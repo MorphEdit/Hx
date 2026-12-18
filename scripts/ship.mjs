@@ -39,13 +39,12 @@
 // A gh call that hits a GitHub rate limit is waited out and retried (scripts/ghwait.mjs): one stderr line per wait,
 // at most HX_GH_WAIT_MAX_SECONDS (default 90) of waiting per run. Past that cap it prints `rate limited until HH:MM`
 // and the step fails as it would without the wait (exit 5). git calls never wait.
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 
 import { readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { ghCaller } from './ghwait.mjs';
 import { appendTestedTree, passedTree } from '../src/tested.ts';
-import { runShell } from '../src/exec.ts';
 import { failedFiles, planRerun, rerunAlone } from '../src/rerun.ts';
 
 const args = process.argv.slice(2);
@@ -140,6 +139,12 @@ if (run('git', ['diff', '--cached', '--quiet']).status !== 0) {
   say('committed');
 }
 
+// the tests (step 3), on exactly what will be merged. A hung run is killed with everything it started:
+// a plain kill of the shell leaves `npm test` → `node --test` → test files running.
+const killTree = (pid) => {
+  if (process.platform === 'win32') try { execFileSync('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }); } catch {}
+  else try { process.kill(-pid, 'SIGKILL'); } catch { try { process.kill(pid, 'SIGKILL'); } catch {} }
+};
 // 2. rebase on the current base: other workers merge while this one works. When the base moves again between the
 // rebase and the merge, the branch is rebased, tested and merged again, up to MOVED_RETRIES times
 const MOVED_RETRIES = 3;
@@ -168,18 +173,29 @@ for (let pass = 0; ; pass++) {
   };
   if (prior) say(`tests: tree ${tree.slice(0, 7)} already passed (${prior.at}) — skipped`);
   else {
-    // a hung run is killed with everything it started: a plain kill of the shell leaves `npm test` → `node --test` →
-    // test files running (runShell kills the tree)
-    const t = await runShell(testCmd, { timeoutMs: testTimeoutMs });
+    const t = await new Promise((resolve) => {
+      const child = spawn(testCmd, [], { shell: true, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32' });
+      let out = '', timedOut = false, settled = false;
+      const keep = (d) => { out = (out + d).slice(-1024 * 1024); };
+      child.stdout.on('data', keep); child.stderr.on('data', keep);
+      const done = (status) => { if (!settled) { settled = true; clearTimeout(timer); resolve({ status, out, timedOut }); } };
+      const timer = setTimeout(() => {
+        timedOut = true;
+        killTree(child.pid);
+        setTimeout(() => done(null), 5000).unref(); // a stray grandchild may still hold the pipes open
+      }, testTimeoutMs);
+      child.on('error', (e) => { out += String(e.message); done(1); });
+      child.on('close', (code) => done(code));
+    });
     const tailOf = (s) => s.trim().split('\n').slice(-40).join('\n');
     const failed = () => {
-      if (t.timedOut) console.error(`ship: tests timed out after ${+(testTimeoutMs / 60_000).toFixed(2)} min (\`${testCmd}\`), process tree killed:\n${tailOf(t.output)}`);
-      else console.error(`ship: tests failed after rebasing on origin/${base} (\`${testCmd}\`):\n${tailOf(t.output)}`);
+      if (t.timedOut) console.error(`ship: tests timed out after ${+(testTimeoutMs / 60_000).toFixed(2)} min (\`${testCmd}\`), process tree killed:\n${tailOf(t.out)}`);
+      else console.error(`ship: tests failed after rebasing on origin/${base} (\`${testCmd}\`):\n${tailOf(t.out)}`);
     };
-    let passed = !t.timedOut && t.code === 0;
+    let passed = !t.timedOut && t.status === 0;
     if (!passed) {
       // each failed file again alone before the failure counts; none found, or more than MAX_RERUN: red as is
-      const plan = planRerun(failedFiles(t.output, process.cwd()));
+      const plan = planRerun(failedFiles(t.out, process.cwd()));
       if (!plan) { record(false); failed(); process.exit(4); }
       say(`tests: ${plan.length} file(s) failed; running each again alone: ${plan.join(', ')}`);
       const stop = new AbortController();
