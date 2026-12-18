@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  accountDir, accountsRule, accountsSharedFile, accountsStateDir, accountStateFile, accountUse, backupsDir, blockedUntil,
+  accountDir, accountsRule, accountsSet, accountsSharedFile, accountsStateDir, accountStateFile, accountUse, backupsDir, blockedUntil,
   expandHome, normPath, pickAccounts, readAccountHold, readAccountState, recordReading, resolvePath, samePath,
   sharedStoreDir, startAccounts, writeAccountHold, writeAccountState, type Account, type AccountState,
 } from '../src/accounts.ts';
@@ -221,4 +221,10 @@ test('state: written through a temp file renamed over it, no temp file left; onl
   // a file that cannot be parsed reads as an empty state
   writeFileSync(accountStateFile('~/.claude-st4'), '{not json');
   assert.deepEqual(readAccountState('~/.claude-st4').windows, {});
+});
+
+test('accountsSet: unset, null and [] are "no accounts"; a list with one entry (valid or not) or a non-list is set', E2E, () => {
+  for (const v of [undefined, null, []]) assert.equal(accountsSet(v), false, String(v));
+  for (const v of [[{ name: 'a', configDir: '~/x' }], [{}], 'x', {}]) assert.equal(accountsSet(v), true, JSON.stringify(v));
+  assert.deepEqual(startAccounts({ accounts: null as any }), { accounts: [], skipped: [] });
 });

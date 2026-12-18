@@ -98,6 +98,14 @@ test('hx run with an invalid accounts list refuses to start, naming the rule: th
   assert.doesNotMatch(r.out, /hx pool up/);
 });
 
+test('hx run with "accounts": null runs as without the key: no accounts line, no crash', E2E, () => {
+  const r = run({ config: { accounts: null } });
+  assert.equal(r.code, 0, r.out);
+  assert.doesNotMatch(r.out, /accounts|Cannot read properties/);
+  assert.match(r.out, /hx pool up/);
+  assert.deepEqual(r.closed, [1]);
+});
+
 test('hx run with every account folder missing refuses to start, naming the folders', E2E, () => {
   const r = run({ config: { accounts: [{ name: 'acc1', configDir: '~/.claude-acc1' }, { name: 'acc2', configDir: '~/.claude-acc2' }] } });
   assert.equal(r.code, 1, r.out);

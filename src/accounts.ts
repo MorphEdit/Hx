@@ -73,6 +73,11 @@ export function configuredAccounts(c: { accounts?: Account[] }): Account[] {
   return Array.isArray(c.accounts) ? c.accounts : [];
 }
 
+/** Whether `accounts` is set: unset, null and [] all mean "no accounts" (hx behaves exactly as without the key). */
+export function accountsSet(accounts: unknown): boolean {
+  return accounts !== undefined && accounts !== null && !(Array.isArray(accounts) && !accounts.length);
+}
+
 /** The rule the list breaks, or null when it is valid. Names unique and matching [a-z0-9][a-z0-9-]*; configDirs
  *  distinct after resolution (case-insensitive on Windows). A configDir equal to sharedStore is allowed. */
 export function accountsRule(accounts: unknown, platform: string = process.platform): string | null {

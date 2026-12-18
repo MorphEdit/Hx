@@ -200,7 +200,7 @@ test('doctor(): returns { checks, code }; configOptional makes a missing config 
 });
 
 // accounts (#490): a required check only when the list is set; the per-account checks come later
-test('hx doctor: an invalid accounts list → required ✗ naming the rule, exit 1; a valid one ✓; unset or [] → no line', E2E, () => {
+test('hx doctor: an invalid accounts list → required ✗ naming the rule, exit 1; a valid one ✓; unset, null or [] → no line', E2E, () => {
   const base = { repo: 'me/app', defaultBranch: 'main', claudeBin: FAKE_CLAUDE, gateCommand: 'npm test' };
   const dup = setup({ config: { ...base, accounts: [{ name: 'a', configDir: '~/.claude-x' }, { name: 'b', configDir: '~/.claude-x/' }] } });
   assert.equal(dup.code, 1, dup.out);
@@ -211,7 +211,7 @@ test('hx doctor: an invalid accounts list → required ✗ naming the rule, exit
   const ok = setup({ config: { ...base, accounts: [{ name: 'acc1', configDir: '~/.claude-missing' }] } });
   assert.equal(ok.code, 0, ok.out + ok.err);
   assert.match(line(ok.out, 'accounts'), /^✓ accounts/);
-  for (const config of [base, { ...base, accounts: [] }]) {
+  for (const config of [base, { ...base, accounts: [] }, { ...base, accounts: null }]) {
     const r = setup({ config });
     assert.equal(r.code, 0, r.out);
     assert.doesNotMatch(r.out, /^. accounts/m);
@@ -225,4 +225,6 @@ test('checkAccounts: required; ✗ with the rule and a fix, ✓ with the count',
   assert.equal(exitCode([bad]), 1);
   const ok = checkAccounts([{ name: 'a', configDir: '~/x' }]);
   assert.deepEqual([ok.mark, ok.required, ok.detail], ['✓', true, '1 listed']);
+  // accounts: null is unset (audit of #504): never a TypeError
+  assert.deepEqual([checkAccounts(null).mark, checkAccounts(null).detail], ['✓', '0 listed']);
 });

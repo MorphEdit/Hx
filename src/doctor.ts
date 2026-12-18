@@ -5,7 +5,7 @@ import { execFile } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { DEFAULTS, effectiveRtddBin, labelSpecs, STATE_DIR, type Config, type Labels } from './config.ts';
-import { accountsRule } from './accounts.ts';
+import { accountsRule, accountsSet } from './accounts.ts';
 import { agentFor } from './agents/index.ts';
 import { hideWindow, inProcess, resolveCmd } from './exec.ts';
 import { autoStartText, serviceId, taskName, taskState, type TaskState } from './service.ts';
@@ -164,7 +164,7 @@ export function checkAccounts(accounts: unknown): Check {
   const label = 'accounts';
   const rule = accountsRule(accounts);
   return rule ? { mark: '✗', label, detail: rule, fix: 'correct "accounts" in .hx/config.json', required: true }
-    : { mark: '✓', label, detail: `${(accounts as unknown[]).length} listed`, required: true };
+    : { mark: '✓', label, detail: `${Array.isArray(accounts) ? accounts.length : 0} listed`, required: true };
 }
 
 export function checkNoRepo(): Check {
@@ -240,7 +240,7 @@ export async function doctor(opts: DoctorOptions = {}): Promise<{ checks: Check[
     checks.push(originCheck, checkConfig(raw !== null, opts.configOptional));
     if (!opts.skipLabels && originCheck.mark === '✓') checks.push(checkLabels(await missingLabels(GH, originCheck.detail!, config.labels, root, t)));
     if (raw !== null) checks.push(checkDefaultBranch(config.defaultBranch), checkGate(config.gateCommand ?? ''));
-    if (raw?.accounts !== undefined && !(Array.isArray(raw.accounts) && !raw.accounts.length)) checks.push(checkAccounts(raw.accounts));
+    if (accountsSet(raw?.accounts)) checks.push(checkAccounts(raw.accounts));
     if (raw !== null && !opts.skipAutoStart) {
       const enabled = config.autoStart === true;
       const task = platform !== 'win32' ? undefined : enabled ? await taskState(taskName(serviceId(config.repo ?? '', root)), root) : 'missing';
